@@ -5,6 +5,7 @@
 
 #include "proxy/D3D9Proxy.h"
 #include "vr_core/DX9DX11Bridge.h"
+#include "common/Config.h"
 #include "common/Log.h"
 
 #include <d3d9.h>
@@ -124,12 +125,33 @@ PFN_Direct3DCreate9 g_origDirect3DCreate9Hook = nullptr;
 std::atomic<bool>   g_hookedSysD3D9Create{false};
 
 IDirect3D9* WINAPI Detour_Direct3DCreate9(UINT sdkVersion) {
-    auto fn = g_origDirect3DCreate9Hook
-                  ? g_origDirect3DCreate9Hook
-                  : reinterpret_cast<PFN_Direct3DCreate9>(g_realProcs[E_Direct3DCreate9]);
-    IDirect3D9* d3d = fn ? fn(sdkVersion) : nullptr;
+    // Upgrade Direct3DCreate9 -> Direct3DCreate9Ex so D3D9Ex WDDM zero-copy shared textures work
+    // with D3D11 / OpenXR (D3D9ExShim transparently emulates D3DPOOL_MANAGED for UE3's static textures).
+    IDirect3D9* d3d = nullptr;
+    bool upgradedEx = false;
+    if (samu::config::Get().enableD3D9ExZeroCopy) {
+        auto realEx = reinterpret_cast<PFN_Direct3DCreate9Ex>(g_realProcs[E_Direct3DCreate9Ex]);
+        if (realEx && reinterpret_cast<FARPROC>(realEx) != reinterpret_cast<FARPROC>(&MissingExport)) {
+            IDirect3D9Ex* d3dEx = nullptr;
+            HRESULT hr = realEx(sdkVersion, &d3dEx);
+            if (SUCCEEDED(hr) && d3dEx) {
+                d3d = d3dEx;
+                upgradedEx = true;
+            } else {
+                LOG_WARN("Direct3DCreate9Ex upgrade failed hr=0x%08lX; falling back to standard Direct3DCreate9.",
+                         static_cast<unsigned long>(hr));
+            }
+        }
+    }
+    if (!d3d) {
+        auto fn = g_origDirect3DCreate9Hook
+                      ? g_origDirect3DCreate9Hook
+                      : reinterpret_cast<PFN_Direct3DCreate9>(g_realProcs[E_Direct3DCreate9]);
+        d3d = fn ? fn(sdkVersion) : nullptr;
+    }
     long n = ++g_createCount;
-    LOG_INFO("Direct3DCreate9(SDK=%u) -> %p (call #%ld)", sdkVersion, static_cast<void*>(d3d), n);
+    LOG_INFO("Direct3DCreate9(SDK=%u) -> %p (%s, call #%ld)", sdkVersion, static_cast<void*>(d3d),
+             upgradedEx ? "IDirect3D9Ex zero-copy" : "standard IDirect3D9", n);
     if (d3d) {
         vr::DX9DX11Bridge::OnDirect3DCreate9(d3d);
     }

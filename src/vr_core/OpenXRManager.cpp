@@ -24,19 +24,19 @@ template <typename T> void SafeRelease(T*& p) {
     if (p) { p->Release(); p = nullptr; }
 }
 
-constexpr uint32_t kDefaultClampedEyeExtent = 1440u;
+constexpr uint32_t kFallbackEyeExtent = 2064u;
+constexpr uint32_t kMaxEyeExtent      = 2560u; // Lens-distortion headroom on Steam Frame (3036 rec) so FXAA/CAS & 110-120% scale reach HMD intact
 
-void ClampedEyeExtent(const XrViewConfigurationView& view, uint32_t& outW, uint32_t& outH) {
-    const auto& cfg = samu::config::Get();
-    const uint32_t recW = view.recommendedImageRectWidth  ? view.recommendedImageRectWidth  : kDefaultClampedEyeExtent;
-    const uint32_t recH = view.recommendedImageRectHeight ? view.recommendedImageRectHeight : kDefaultClampedEyeExtent;
-    // Keep OpenXR swapchains sharp (>=1440 px) rather than shrinking them to the windowed desktop height.
-    uint32_t maxH = kDefaultClampedEyeExtent;
-    if (cfg.renderHeight > 0) {
-        maxH = std::max(kDefaultClampedEyeExtent, static_cast<uint32_t>(cfg.renderHeight));
-    }
-    outW = std::max(480u, std::min(recW, maxH) & ~7u);
-    outH = std::max(480u, std::min(recH, maxH) & ~7u);
+void ClampedEyeExtent(const XrViewConfigurationView& view, uint32_t maxW, uint32_t maxH,
+                      uint32_t& outW, uint32_t& outH) {
+    // Use the HMD's native OpenXR recommended resolution up to 2560px per eye so SteamVR lens-distortion
+    // sampling and our D3D11 FXAA 3.11 + CAS + 2D crosshair preserve full edge smoothness.
+    const uint32_t recW  = view.recommendedImageRectWidth  ? view.recommendedImageRectWidth  : kFallbackEyeExtent;
+    const uint32_t recH  = view.recommendedImageRectHeight ? view.recommendedImageRectHeight : kFallbackEyeExtent;
+    const uint32_t limW  = std::min(kMaxEyeExtent, maxW ? maxW : kMaxEyeExtent);
+    const uint32_t limH  = std::min(kMaxEyeExtent, maxH ? maxH : kMaxEyeExtent);
+    outW = std::max(640u, std::min(recW, limW) & ~7u);
+    outH = std::max(640u, std::min(recH, limH) & ~7u);
 }
 
 struct BindingSet {
@@ -97,7 +97,6 @@ bool OpenXRManager::Initialize() {
         CreateSwapchains() && CreateSpaces() && CreateActions()) {
         CreateReticleSwapchain(m_reticleSwapchain, false);   // optional: failure only disables the hand reticle
         CreateReticleSwapchain(m_reticleLitSwapchain, true);
-        CreateVrMenuSwapchain();
         DX9DX11Bridge::BindOpenXRManager(this);
         LOG_INFO("OpenXR: initialization complete, waiting for session READY.");
         return true;
@@ -115,21 +114,25 @@ bool OpenXRManager::CreateInstance() {
     xrEnumerateInstanceExtensionProperties(nullptr, extCount, &extCount, exts.data());
 
     bool hasD3D11 = false;
-    for (const auto& e : exts)
+    m_hasEyeGazeExt = false;
+    for (const auto& e : exts) {
         if (std::strcmp(e.extensionName, XR_KHR_D3D11_ENABLE_EXTENSION_NAME) == 0) hasD3D11 = true;
-    LOG_INFO("OpenXR: runtime exposes %u extensions; XR_KHR_D3D11_enable=%s", extCount,
-             hasD3D11 ? "yes" : "NO");
+        if (std::strcmp(e.extensionName, XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME) == 0) m_hasEyeGazeExt = true;
+    }
+    LOG_INFO("OpenXR: runtime exposes %u extensions; XR_KHR_D3D11_enable=%s, XR_EXT_eye_gaze_interaction=%s",
+             extCount, hasD3D11 ? "yes" : "NO", m_hasEyeGazeExt ? "yes" : "no");
     if (!hasD3D11) return false;
 
-    const char* enabled[] = {XR_KHR_D3D11_ENABLE_EXTENSION_NAME};
+    std::vector<const char*> enabled = {XR_KHR_D3D11_ENABLE_EXTENSION_NAME};
+    if (m_hasEyeGazeExt) enabled.push_back(XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME);
     XrInstanceCreateInfo ci{XR_TYPE_INSTANCE_CREATE_INFO};
     std::strncpy(ci.applicationInfo.applicationName, "SAMU-VR", XR_MAX_APPLICATION_NAME_SIZE - 1);
     ci.applicationInfo.applicationVersion = 1;
     std::strncpy(ci.applicationInfo.engineName, "UnrealEngine3", XR_MAX_ENGINE_NAME_SIZE - 1);
     ci.applicationInfo.engineVersion = 3;
     ci.applicationInfo.apiVersion = XR_API_VERSION_1_0; // widest runtime compatibility
-    ci.enabledExtensionCount = 1;
-    ci.enabledExtensionNames = enabled;
+    ci.enabledExtensionCount = static_cast<uint32_t>(enabled.size());
+    ci.enabledExtensionNames = enabled.data();
     if (!Check(xrCreateInstance(&ci, &m_instance), "xrCreateInstance")) return false;
 
     XrInstanceProperties ip{XR_TYPE_INSTANCE_PROPERTIES};
@@ -142,12 +145,18 @@ bool OpenXRManager::CreateInstance() {
     sgi.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
     if (!Check(xrGetSystem(m_instance, &sgi, &m_systemId), "xrGetSystem (HMD)")) return false;
 
+    XrSystemEyeGazeInteractionPropertiesEXT eyeProps{XR_TYPE_SYSTEM_EYE_GAZE_INTERACTION_PROPERTIES_EXT};
     XrSystemProperties sp{XR_TYPE_SYSTEM_PROPERTIES};
+    if (m_hasEyeGazeExt) sp.next = &eyeProps;
     xrGetSystemProperties(m_instance, m_systemId, &sp);
-    LOG_INFO("OpenXR: system '%s' vendor=0x%X maxRes=%ux%u posTracking=%d oriTracking=%d",
+    m_eyeGazeSupported = m_hasEyeGazeExt && (eyeProps.supportsEyeGazeInteraction != XR_FALSE);
+    if (sp.graphicsProperties.maxSwapchainImageWidth > 0)  m_maxSwapchainW = sp.graphicsProperties.maxSwapchainImageWidth;
+    if (sp.graphicsProperties.maxSwapchainImageHeight > 0) m_maxSwapchainH = sp.graphicsProperties.maxSwapchainImageHeight;
+    LOG_INFO("OpenXR: system '%s' vendor=0x%X maxRes=%ux%u posTracking=%d oriTracking=%d eyeTracking=%d",
              sp.systemName, sp.vendorId, sp.graphicsProperties.maxSwapchainImageWidth,
              sp.graphicsProperties.maxSwapchainImageHeight,
-             sp.trackingProperties.positionTracking, sp.trackingProperties.orientationTracking);
+             sp.trackingProperties.positionTracking, sp.trackingProperties.orientationTracking,
+             m_eyeGazeSupported ? 1 : 0);
 
     uint32_t viewCount = 0;
     xrEnumerateViewConfigurationViews(m_instance, m_systemId, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,
@@ -173,6 +182,7 @@ bool OpenXRManager::CreateD3D11Device() {
 
     XrGraphicsRequirementsD3D11KHR reqs{XR_TYPE_GRAPHICS_REQUIREMENTS_D3D11_KHR};
     if (!Check(getReqs(m_instance, m_systemId, &reqs), "xrGetD3D11GraphicsRequirementsKHR")) return false;
+    DX9DX11Bridge::SetTargetAdapterLuid(reqs.adapterLuid);
 
     IDXGIFactory1* factory = nullptr;
     if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory)))) {
@@ -270,7 +280,7 @@ bool OpenXRManager::CreateSwapchains() {
     for (int eye = 0; eye < 2; ++eye) {
         uint32_t w = 0;
         uint32_t h = 0;
-        ClampedEyeExtent(m_viewConfigs[eye], w, h);
+        ClampedEyeExtent(m_viewConfigs[eye], m_maxSwapchainW, m_maxSwapchainH, w, h);
 
         XrSwapchainCreateInfo sci{XR_TYPE_SWAPCHAIN_CREATE_INFO};
         sci.usageFlags  = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT |
@@ -309,10 +319,10 @@ bool OpenXRManager::CreateSwapchains() {
                  eye, w, h, static_cast<long long>(m_swapchainFormat), imgCount);
     }
 
-    // Initialize the DX9-to-DX11 shared textures matching the clamped eye swapchain dimensions.
+    // Initialize the DX9-to-DX11 shared textures matching the full native eye swapchain dimensions.
     uint32_t eyeW = 0;
     uint32_t eyeH = 0;
-    ClampedEyeExtent(m_viewConfigs[0], eyeW, eyeH);
+    ClampedEyeExtent(m_viewConfigs[0], m_maxSwapchainW, m_maxSwapchainH, eyeW, eyeH);
     GetDX9DX11Bridge().InitializeD3D11Resources(m_d3d11Device, m_d3d11Context, eyeW, eyeH);
 
     return true;
@@ -464,39 +474,6 @@ bool OpenXRManager::CreateReticleSwapchain(XrSwapchain& outSwapchain, bool lit) 
     return true;
 }
 
-bool OpenXRManager::CreateVrMenuSwapchain() {
-    XrSwapchainCreateInfo sci{XR_TYPE_SWAPCHAIN_CREATE_INFO};
-    sci.createFlags = 0;
-    sci.usageFlags  = XR_SWAPCHAIN_USAGE_SAMPLED_BIT | XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
-    sci.format      = m_swapchainFormat;
-    sci.sampleCount = 1;
-    sci.width       = VrSettingsMenu::kWidth;
-    sci.height      = VrSettingsMenu::kHeight;
-    sci.faceCount   = 1;
-    sci.arraySize   = 1;
-    sci.mipCount    = 1;
-    if (!Check(xrCreateSwapchain(m_session, &sci, &m_vrMenuSwapchain), "xrCreateSwapchain(vrMenu)")) {
-        m_vrMenuSwapchain = XR_NULL_HANDLE;
-        return false;
-    }
-    uint32_t imgCount = 0;
-    xrEnumerateSwapchainImages(m_vrMenuSwapchain, 0, &imgCount, nullptr);
-    std::vector<XrSwapchainImageD3D11KHR> imgs(imgCount, {XR_TYPE_SWAPCHAIN_IMAGE_D3D11_KHR});
-    if (imgCount == 0 || XR_FAILED(xrEnumerateSwapchainImages(m_vrMenuSwapchain, imgCount, &imgCount,
-                                       reinterpret_cast<XrSwapchainImageBaseHeader*>(imgs.data())))) {
-        xrDestroySwapchain(m_vrMenuSwapchain);
-        m_vrMenuSwapchain = XR_NULL_HANDLE;
-        return false;
-    }
-    m_vrMenuImages.clear();
-    m_vrMenuImages.reserve(imgCount);
-    for (const auto& img : imgs) m_vrMenuImages.push_back(img.texture);
-    m_vrMenu.MarkDirty();
-    LOG_INFO("OpenXR: VR Settings Menu swapchain created (%ux%u, images=%u).",
-             VrSettingsMenu::kWidth, VrSettingsMenu::kHeight, imgCount);
-    return true;
-}
-
 bool OpenXRManager::CreateSpaces() {
     XrReferenceSpaceCreateInfo rs{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
     rs.poseInReferenceSpace = math::IdentityPose();
@@ -534,7 +511,6 @@ bool OpenXRManager::CreateActions() {
     if (!makeAction(XR_ACTION_TYPE_FLOAT_INPUT,    "squeeze_value", "Grip Squeeze",   m_squeezeValueAction)) return false;
     if (!makeAction(XR_ACTION_TYPE_BOOLEAN_INPUT,  "jump_button",    "Jump / Boost",     m_jumpButtonAction))   return false;
     if (!makeAction(XR_ACTION_TYPE_BOOLEAN_INPUT,  "menu_button",    "Menu / Back",      m_menuButtonAction))   return false;
-    if (!makeAction(XR_ACTION_TYPE_BOOLEAN_INPUT,  "vr_menu_button", "VR Settings Menu", m_vrMenuButtonAction)) return false;
     if (!makeAction(XR_ACTION_TYPE_BOOLEAN_INPUT,  "sprint_click",   "Sprint Click (L3)", m_sprintClickAction)) return false;
 
     auto path = [&](const char* s) {
@@ -562,7 +538,6 @@ bool OpenXRManager::CreateActions() {
             b.push_back({m_jumpButtonAction,   path("/user/hand/left/input/x/click")});
             b.push_back({m_menuButtonAction,   path("/user/hand/left/input/menu/click")});
             b.push_back({m_menuButtonAction,   path("/user/hand/right/input/b/click")});
-            b.push_back({m_vrMenuButtonAction, path("/user/hand/right/input/thumbstick/click")});
             b.push_back({m_sprintClickAction,  path("/user/hand/left/input/thumbstick/click")});
         } else if (pName.find("valve/index_controller") != std::string_view::npos) {
             b.push_back({m_thumbstickAction,   path("/user/hand/left/input/thumbstick")});
@@ -575,7 +550,6 @@ bool OpenXRManager::CreateActions() {
             b.push_back({m_jumpButtonAction,   path("/user/hand/left/input/a/click")});
             b.push_back({m_menuButtonAction,   path("/user/hand/left/input/b/click")});
             b.push_back({m_menuButtonAction,   path("/user/hand/right/input/b/click")});
-            b.push_back({m_vrMenuButtonAction, path("/user/hand/right/input/thumbstick/click")});
             b.push_back({m_sprintClickAction,  path("/user/hand/left/input/thumbstick/click")});
         } else if (pName.find("microsoft/motion_controller") != std::string_view::npos) {
             b.push_back({m_thumbstickAction,   path("/user/hand/left/input/thumbstick")});
@@ -588,7 +562,6 @@ bool OpenXRManager::CreateActions() {
             b.push_back({m_jumpButtonAction,   path("/user/hand/right/input/trackpad/click")});
             b.push_back({m_menuButtonAction,   path("/user/hand/left/input/menu/click")});
             b.push_back({m_menuButtonAction,   path("/user/hand/right/input/menu/click")});
-            b.push_back({m_vrMenuButtonAction, path("/user/hand/right/input/thumbstick/click")});
             b.push_back({m_sprintClickAction,  path("/user/hand/left/input/thumbstick/click")});
         } else if (pName.find("htc/vive_controller") != std::string_view::npos) {
             b.push_back({m_thumbstickAction,   path("/user/hand/left/input/trackpad")});
@@ -625,6 +598,31 @@ bool OpenXRManager::CreateActions() {
         if (!Check(xrCreateActionSpace(m_session, &sci, &m_gripSpaces[h]), "xrCreateActionSpace(grip)")) return false;
     }
 
+    // Optional eye-gaze action & space (XR_EXT_eye_gaze_interaction) for gaze-adaptive sharpening/anti-shimmer.
+    if (m_eyeGazeSupported) {
+        XrActionCreateInfo eaci{XR_TYPE_ACTION_CREATE_INFO};
+        eaci.actionType = XR_ACTION_TYPE_POSE_INPUT;
+        std::strcpy(eaci.actionName, "eye_gaze");
+        std::strcpy(eaci.localizedActionName, "Eye Gaze");
+        if (XR_SUCCEEDED(xrCreateAction(m_actionSet, &eaci, &m_eyeGazeAction))) {
+            XrActionSuggestedBinding eb{m_eyeGazeAction, path("/user/eyes_ext/input/gaze_ext/pose")};
+            XrInteractionProfileSuggestedBinding esb{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
+            esb.interactionProfile     = path("/interaction_profiles/ext/eye_gaze_interaction");
+            esb.suggestedBindings      = &eb;
+            esb.countSuggestedBindings = 1;
+            if (XR_SUCCEEDED(xrSuggestInteractionProfileBindings(m_instance, &esb))) {
+                XrActionSpaceCreateInfo esci{XR_TYPE_ACTION_SPACE_CREATE_INFO};
+                esci.action            = m_eyeGazeAction;
+                esci.poseInActionSpace = math::IdentityPose();
+                if (XR_SUCCEEDED(xrCreateActionSpace(m_session, &esci, &m_eyeGazeSpace))) {
+                    LOG_INFO("OpenXR: eye-gaze tracking action space ready (XR_EXT_eye_gaze_interaction).");
+                }
+            } else {
+                LOG_WARN("OpenXR: eye-gaze interaction profile binding rejected; falling back to uniform sharpening.");
+            }
+        }
+    }
+
     XrSessionActionSetsAttachInfo ai{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
     ai.countActionSets = 1;
     ai.actionSets = &m_actionSet;
@@ -648,16 +646,19 @@ void OpenXRManager::Shutdown() {
         if (m_aimSpaces[h]) { xrDestroySpace(m_aimSpaces[h]); m_aimSpaces[h] = XR_NULL_HANDLE; }
         if (m_gripSpaces[h]) { xrDestroySpace(m_gripSpaces[h]); m_gripSpaces[h] = XR_NULL_HANDLE; }
     }
+    if (m_eyeGazeSpace) { xrDestroySpace(m_eyeGazeSpace); m_eyeGazeSpace = XR_NULL_HANDLE; }
+    m_eyeGazeAction = XR_NULL_HANDLE;
+    m_eyeGazeValid = false;
+    m_eyeGazeSupported = false;
+    m_hasEyeGazeExt = false;
     if (m_reticleSwapchain) { xrDestroySwapchain(m_reticleSwapchain); m_reticleSwapchain = XR_NULL_HANDLE; }
     if (m_reticleLitSwapchain) { xrDestroySwapchain(m_reticleLitSwapchain); m_reticleLitSwapchain = XR_NULL_HANDLE; }
-    m_vrMenuImages.clear();
-    if (m_vrMenuSwapchain) { xrDestroySwapchain(m_vrMenuSwapchain); m_vrMenuSwapchain = XR_NULL_HANDLE; }
     if (m_viewSpace) { xrDestroySpace(m_viewSpace); m_viewSpace = XR_NULL_HANDLE; }
     if (m_baseSpace) { xrDestroySpace(m_baseSpace); m_baseSpace = XR_NULL_HANDLE; }
     if (m_actionSet) { xrDestroyActionSet(m_actionSet); m_actionSet = XR_NULL_HANDLE; }
     m_aimPoseAction = m_gripPoseAction = XR_NULL_HANDLE;
     m_thumbstickAction = m_triggerValueAction = m_squeezeValueAction = m_jumpButtonAction = XR_NULL_HANDLE;
-    m_menuButtonAction = m_vrMenuButtonAction = XR_NULL_HANDLE;
+    m_menuButtonAction = m_sprintClickAction = XR_NULL_HANDLE;
     if (m_session) { xrDestroySession(m_session); m_session = XR_NULL_HANDLE; }
     if (m_instance) { xrDestroyInstance(m_instance); m_instance = XR_NULL_HANDLE; }
     m_systemId = XR_NULL_SYSTEM_ID;
@@ -748,10 +749,6 @@ bool OpenXRManager::AcquireAndBlitEyeSwapchain(int swapIdx, int slot, DX9DX11Bri
 }
 
 namespace {
-
-constexpr float kVrMenuDistM   = 1.45f;
-constexpr float kVrMenuWidthM  = 1.05f;
-constexpr float kVrMenuHeightM = kVrMenuWidthM * static_cast<float>(VrSettingsMenu::kHeight) / static_cast<float>(VrSettingsMenu::kWidth);
 
 XrPosef PlaceYawQuadInFrontOfHead(const XrPosef& headPose, float distM, float* outYawDeg = nullptr) {
     const XrQuaternionf& q = headPose.orientation;
@@ -849,36 +846,6 @@ bool OpenXRManager::RayHitFlatScreen(const XrPosef& aimPose, float& u, float& v)
     return RayHitQuad(aimPose, m_quadPose, widthM, heightM, u, v);
 }
 
-void OpenXRManager::SetVrMenuOpen(bool open) {
-    if (m_vrMenuOpen.exchange(open, std::memory_order_relaxed) == open) return;
-    std::lock_guard lock(m_vrMenuMutex);
-    m_vrMenu.SetOpen(open);
-    if (open) {
-        m_vrMenuNeedsPlacement.store(true, std::memory_order_relaxed);
-    }
-    LOG_INFO("VrMenu: %s", open ? "OPENED" : "closed");
-}
-
-VrMenuUpdateResult OpenXRManager::UpdateVrMenu(const TrackingState& s) {
-    if (!IsVrMenuOpen()) return {};
-    float u = 0.5f, v = 0.5f;
-    const bool hit = s.rightAim.positionValid && s.rightAim.orientationValid &&
-                     RayHitQuad(s.rightAim.pose, m_vrMenuPose, kVrMenuWidthM, kVrMenuHeightM, u, v);
-    VrMenuUpdateResult res;
-    {
-        std::lock_guard lock(m_vrMenuMutex);
-        res = m_vrMenu.Update(s.input, hit, u, v);
-    }
-    if (res.recenterRequested) {
-        m_vrMenuNeedsPlacement.store(true, std::memory_order_relaxed);
-        m_quadNeedsPlacement.store(true, std::memory_order_relaxed);
-    }
-    if (res.closeRequested) {
-        SetVrMenuOpen(false);
-    }
-    return res;
-}
-
 bool OpenXRManager::LookupPoseSample(uint64_t id, PoseSample& out) const {
     if (id == 0) return false;
     std::lock_guard lock(m_stateMutex);
@@ -913,8 +880,7 @@ bool OpenXRManager::RunFrame() {
     };
     XrCompositionLayerQuad quad{XR_TYPE_COMPOSITION_LAYER_QUAD};
     XrCompositionLayerQuad reticle{XR_TYPE_COMPOSITION_LAYER_QUAD};
-    XrCompositionLayerQuad vrMenuQuad{XR_TYPE_COMPOSITION_LAYER_QUAD};
-    const XrCompositionLayerBaseHeader* layers[3] = {nullptr, nullptr, nullptr};
+    const XrCompositionLayerBaseHeader* layers[2] = {nullptr, nullptr};
     uint32_t layerCount = 0;
 
     bool submitLayer = false;
@@ -930,47 +896,128 @@ bool OpenXRManager::RunFrame() {
                                                                         : slots[1].serial - slots[0].serial;
         bool afr = immersiveReq && (m_displayBlend >= 0.999f) && m_swapchains[1] &&
                    slots[0].tagged && slots[1].tagged && slots[0].eye == 0 && slots[1].eye == 1 && serialGap <= 2;
+
+        // Pre-compute projection pose & FOV before blitting slot 0 so Mono mode can composite a razor-sharp,
+        // zero-disparity 2D vector hand crosshair directly into the native-res eye texture (no 3D quad doubling!).
+        const float aspectHW = bridge.LastBackBufferAspectHOverW();
+        const float hHalf = std::clamp(m_gameFovDeg.load(std::memory_order_relaxed), 40.0f, 150.0f)
+                            * 0.5f * 3.14159265358979323846f / 180.0f;
+        const float viewScale = samu::config::GetViewScale();
+        float tanH = std::tan(hHalf) * viewScale;
+        float tanV = tanH * aspectHW;
+        const float mH = m_measTanH.load(std::memory_order_relaxed);
+        const float mV = m_measTanV.load(std::memory_order_relaxed);
+        if (mH > 0.0f && mV > 0.0f && std::fabs((mV / mH) - aspectHW) < 0.08f) {
+            tanH = mH;
+            tanV = mV;
+        }
+        XrPosef headPose = ts.hmd.orientationValid ? ts.hmd.pose : ts.views[0].pose;
+        if (!ts.hmd.positionValid) {
+            headPose.position.x = 0.5f * (ts.views[0].pose.position.x + ts.views[1].pose.position.x);
+            headPose.position.y = 0.5f * (ts.views[0].pose.position.y + ts.views[1].pose.position.y);
+            headPose.position.z = 0.5f * (ts.views[0].pose.position.z + ts.views[1].pose.position.z);
+        }
+
+        const auto nowBlend = std::chrono::steady_clock::now();
+        float dtBlend = 0.011f;
+        if (m_lastBlendTime.time_since_epoch().count() != 0) {
+            dtBlend = std::clamp(std::chrono::duration<float>(nowBlend - m_lastBlendTime).count(), 0.001f, 0.05f);
+        }
+        m_lastBlendTime = nowBlend;
+        constexpr float kTransitionSec = 0.24f;
+        const float nextBlend = immersiveReq ? std::min(1.0f, m_displayBlend + dtBlend / kTransitionSec)
+                                             : std::max(0.0f, m_displayBlend - dtBlend / kTransitionSec);
+        const bool willUseProjection = immersiveReq && (nextBlend >= 0.999f);
+
+        DX9DX11Bridge::ReticleOverlay monoReticle{};
+        if (willUseProjection && !afr && m_handReticleVisible.load(std::memory_order_relaxed) &&
+            ts.rightAim.positionValid && ts.rightAim.orientationValid && ts.hmd.orientationValid) {
+            const float wantDist = std::clamp(m_handReticleDistM.load(std::memory_order_relaxed), 0.6f, 60.0f);
+            m_reticleDistSmooth += (wantDist - m_reticleDistSmooth) * 0.4f;
+            const float kDist = m_reticleDistSmooth;
+            const bool  lit   = m_handReticleLit.load(std::memory_order_relaxed);
+            const XrVector3f fwd = math::RotateVector(ts.rightAim.pose.orientation, XrVector3f{0.0f, 0.0f, -1.0f});
+            const XrVector3f hitPos{ts.rightAim.pose.position.x + fwd.x * kDist,
+                                    ts.rightAim.pose.position.y + fwd.y * kDist,
+                                    ts.rightAim.pose.position.z + fwd.z * kDist};
+
+            // Project hitPos into the exact camera pose of slot 0 (matched render pose when available) so the
+            // 2D crosshair stays locked onto the exact grapple spot with 0.00 px L/R disparity!
+            XrPosef camPose = headPose;
+            PoseSample ps0;
+            if (cfg.matchRenderPose && slots[0].tagged && LookupPoseSample(slots[0].sampleId, ps0) && ps0.headValid) {
+                camPose = ps0.head;
+            }
+            const XrQuaternionf qInv{-camPose.orientation.x, -camPose.orientation.y,
+                                     -camPose.orientation.z,  camPose.orientation.w};
+            const XrVector3f rel{hitPos.x - camPose.position.x,
+                                 hitPos.y - camPose.position.y,
+                                 hitPos.z - camPose.position.z};
+            const XrVector3f loc = math::RotateVector(qInv, rel);
+            if (loc.z < -1e-4f && tanH > 1e-3f && tanV > 1e-3f) {
+                const float ndcX = (loc.x / -loc.z) / tanH;
+                const float ndcY = (loc.y / -loc.z) / tanV;
+                const float u = 0.5f + 0.5f * ndcX;
+                const float v = 0.5f - 0.5f * ndcY;
+                if (u > -0.1f && u < 1.1f && v > -0.1f && v < 1.1f) {
+                    const float halfTan = (lit ? 0.056f : 0.043f) * samu::config::GetReticleScale();
+                    monoReticle.visible = true;
+                    monoReticle.lit     = lit;
+                    monoReticle.u       = u;
+                    monoReticle.v       = v;
+                    monoReticle.radU    = (halfTan / tanH) * 0.5f;
+                    monoReticle.radV    = (halfTan / tanV) * 0.5f;
+                    static bool s_monoRetLogged = false;
+                    if (!s_monoRetLogged) {
+                        s_monoRetLogged = true;
+                        LOG_INFO("OpenXR: compositing crisp 2D native-res Mono hand reticle in shader (zero L/R disparity, uv=(%.3f, %.3f)).",
+                                 u, v);
+                    }
+                }
+            }
+        }
+        bridge.SetMonoReticleOverlay(monoReticle);
+
+        DX9DX11Bridge::EyeGazeOverlay gazeOv{};
+        if (willUseProjection && m_eyeGazeValid && tanH > 1e-3f && tanV > 1e-3f) {
+            const XrVector3f gDir = math::RotateVector(m_eyeGazeViewPose.orientation, XrVector3f{0.0f, 0.0f, -1.0f});
+            if (gDir.z < -0.1f) {
+                const float gu = 0.5f + 0.5f * (gDir.x / -gDir.z) / tanH;
+                const float gv = 0.5f - 0.5f * (gDir.y / -gDir.z) / tanV;
+                gazeOv.active = true;
+                gazeOv.u      = std::clamp(gu, 0.05f, 0.95f);
+                gazeOv.v      = std::clamp(gv, 0.05f, 0.95f);
+                static bool s_gazeLogged = false;
+                if (!s_gazeLogged) {
+                    s_gazeLogged = true;
+                    LOG_INFO("OpenXR: live eye-tracked gaze-adaptive sharpening ACTIVE (gaze uv=(%.3f, %.3f)).",
+                             gazeOv.u, gazeOv.v);
+                }
+            }
+        }
+        bridge.SetEyeGazeOverlay(gazeOv);
+
         bool blitOk = ts.viewsValid && AcquireAndBlitEyeSwapchain(0, 0, &slots[0]);
         if (blitOk && afr) afr = AcquireAndBlitEyeSwapchain(1, 1, &slots[1]);
         // Re-validate with the info captured atomically with each copy.
         if (afr) afr = slots[0].eye == 0 && slots[1].eye == 1 && slots[0].tagged && slots[1].tagged;
         if (blitOk) {
-            const float aspectHW = bridge.LastBackBufferAspectHOverW();
             const XrRect2Di fullRect{{0, 0}, {static_cast<int32_t>(ts.views[0].width),
                                               static_cast<int32_t>(ts.views[0].height)}};
 
-            const auto nowBlend = std::chrono::steady_clock::now();
-            float dtBlend = 0.011f;
-            if (m_lastBlendTime.time_since_epoch().count() != 0) {
-                dtBlend = std::clamp(std::chrono::duration<float>(nowBlend - m_lastBlendTime).count(), 0.001f, 0.05f);
-            }
-            m_lastBlendTime = nowBlend;
-
-            // Compute game projection tangents & current HMD head pose for both immersive mode and smooth morphs.
-            const float hHalf = std::clamp(m_gameFovDeg.load(std::memory_order_relaxed), 40.0f, 150.0f)
-                                * 0.5f * 3.14159265358979323846f / 180.0f;
-            const float viewScale = samu::config::GetViewScale();
-            float tanH = std::tan(hHalf) * viewScale;
-            float tanV = tanH * aspectHW;
-            // m_measTanH/m_measTanV is measured from the game's actual camera projection (which already incorporates
-            // ViewScale via VrFovOr), so matching it directly guarantees 1:1 head-turn angular lock without skew.
-            const float mH = m_measTanH.load(std::memory_order_relaxed);
-            const float mV = m_measTanV.load(std::memory_order_relaxed);
-            if (mH > 0.0f && mV > 0.0f && std::fabs((mV / mH) - aspectHW) < 0.08f) {
-                tanH = mH;
-                tanV = mV;
-            }
-            XrPosef headPose = ts.hmd.orientationValid ? ts.hmd.pose : ts.views[0].pose;
-            if (!ts.hmd.positionValid) {
-                headPose.position.x = 0.5f * (ts.views[0].pose.position.x + ts.views[1].pose.position.x);
-                headPose.position.y = 0.5f * (ts.views[0].pose.position.y + ts.views[1].pose.position.y);
-                headPose.position.z = 0.5f * (ts.views[0].pose.position.z + ts.views[1].pose.position.z);
-            }
-
-            constexpr float kTransitionSec = 0.24f;
             constexpr float kFullQuadDistM = 1.55f;
-            const float targetDistM  = std::clamp(cfg.flatScreenDistanceM, 0.5f, 20.0f);
+            const float targetDistM  = std::clamp(samu::config::GetFlatScreenDistanceM(), 1.0f, 6.0f);
             const float targetWidthM = std::clamp(cfg.flatScreenWidthM, 0.5f, 30.0f);
+            if (!immersiveReq && std::fabs(targetDistM - m_lastFlatDistM) > 0.01f && ts.hmd.orientationValid) {
+                // Live update when user adjusts Menu Screen Distance in native VR Options.
+                const XrVector3f dir = math::RotateVector(m_quadTargetPose.orientation, XrVector3f{0.0f, 0.0f, -1.0f});
+                m_quadTargetPose.position = XrVector3f{
+                    headPose.position.x + dir.x * targetDistM,
+                    headPose.position.y + dir.y * targetDistM,
+                    headPose.position.z + dir.z * targetDistM};
+                if (m_displayBlend <= 0.001f) m_quadPose = m_quadTargetPose;
+            }
+            m_lastFlatDistM = targetDistM;
 
             if (immersiveReq != m_prevImmersiveTarget) {
                 if (ts.hmd.orientationValid) {
@@ -998,10 +1045,8 @@ bool OpenXRManager::RunFrame() {
                 }
             }
 
-            const float blendStep = dtBlend / kTransitionSec;
-            m_displayBlend = immersiveReq ? std::min(1.0f, m_displayBlend + blendStep)
-                                          : std::max(0.0f, m_displayBlend - blendStep);
-            const bool useProjection = immersiveReq && (m_displayBlend >= 0.999f);
+            m_displayBlend = nextBlend;
+            const bool useProjection = willUseProjection;
 
             if (immersiveReq != m_lastSubmittedImmersive) {
                 LOG_INFO("OpenXR: display mode -> %s", immersiveReq ? "IMMERSIVE (projection, game-matched FOV)"
@@ -1046,16 +1091,19 @@ bool OpenXRManager::RunFrame() {
                 layers[0] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&layer);
                 layerCount = 1;
 
-                // Hand reticle: a quad on the right controller's aim ray at the distance of whatever the ray hits
-                // in the game world (traced by the bridge), facing the viewer. The game's aim is pointed at that
-                // same spot, so this marks where the grapple will go. It brightens in cyan when grapple-able.
-                if (m_reticleSwapchain && m_handReticleVisible.load(std::memory_order_relaxed) &&
+                // Hand reticle 3D quad layer: ONLY submitted in AFR true-stereo mode.
+                // In Mono mode (!afr), the reticle is already composited at full native resolution directly inside
+                // the D3D11 eye shader above so both eyes see 100% identical pixels (zero double-vision or blur).
+                if (afr && m_reticleSwapchain && m_handReticleVisible.load(std::memory_order_relaxed) &&
                     ts.rightAim.positionValid && ts.rightAim.orientationValid && ts.hmd.orientationValid) {
                     const float wantDist = std::clamp(m_handReticleDistM.load(std::memory_order_relaxed), 0.6f, 60.0f);
                     m_reticleDistSmooth += (wantDist - m_reticleDistSmooth) * 0.4f;
                     const float kDist = m_reticleDistSmooth;
                     const bool  lit   = m_handReticleLit.load(std::memory_order_relaxed) && m_reticleLitSwapchain;
                     const XrVector3f fwd = math::RotateVector(ts.rightAim.pose.orientation, XrVector3f{0.0f, 0.0f, -1.0f});
+                    const XrVector3f hitPos{ts.rightAim.pose.position.x + fwd.x * kDist,
+                                            ts.rightAim.pose.position.y + fwd.y * kDist,
+                                            ts.rightAim.pose.position.z + fwd.z * kDist};
                     reticle.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT |
                                          XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT;
                     reticle.space         = m_baseSpace;
@@ -1063,21 +1111,12 @@ bool OpenXRManager::RunFrame() {
                     reticle.subImage.swapchain       = lit ? m_reticleLitSwapchain : m_reticleSwapchain;
                     reticle.subImage.imageRect       = XrRect2Di{{0, 0}, {256, 256}};
                     reticle.subImage.imageArrayIndex = 0;
-                    reticle.pose.orientation = ts.hmd.pose.orientation;
-                    reticle.pose.position    = XrVector3f{ts.rightAim.pose.position.x + fwd.x * kDist,
-                                                          ts.rightAim.pose.position.y + fwd.y * kDist,
-                                                          ts.rightAim.pose.position.z + fwd.z * kDist};
+                    reticle.pose.orientation = headPose.orientation;
+                    reticle.pose.position    = hitPos;
                     const float reticleSize = kDist * (lit ? 0.112f : 0.086f) * samu::config::GetReticleScale();
                     reticle.size = XrExtent2Df{reticleSize, reticleSize};
                     layers[1] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&reticle);
                     layerCount = 2;
-                    static bool s_reticleLogged = false;
-                    if (!s_reticleLogged) {
-                        s_reticleLogged = true;
-                        LOG_INFO("OpenXR: first hand reticle quad submitted (dist=%.2f m, size=%.2f m, lit=%d, pos=(%.2f, %.2f, %.2f)).",
-                                 kDist, reticleSize, lit ? 1 : 0,
-                                 reticle.pose.position.x, reticle.pose.position.y, reticle.pose.position.z);
-                    }
                 }
             } else {
                 // Smooth morph between full-FOV VR gaze and comfortable resting 2D virtual screen (240ms smoothstep).
@@ -1107,47 +1146,6 @@ bool OpenXRManager::RunFrame() {
                 quad.size = XrExtent2Df{m_quadCurWidthM, m_quadCurWidthM * aspectHW};
                 layers[0] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad);
                 layerCount = 1;
-            }
-
-            // Overlay in-headset VR Settings Menu quad on top when open.
-            if (m_vrMenuOpen.load(std::memory_order_relaxed) && m_vrMenuSwapchain && layerCount < 3) {
-                if (m_vrMenuNeedsPlacement.exchange(false, std::memory_order_relaxed) && ts.hmd.orientationValid) {
-                    m_vrMenuPose = PlaceYawQuadInFrontOfHead(ts.hmd.pose, kVrMenuDistM);
-                }
-                bool uploaded = false;
-                {
-                    std::lock_guard lock(m_vrMenuMutex);
-                    const bool bgra = (m_swapchainFormat == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
-                                       m_swapchainFormat == DXGI_FORMAT_B8G8R8A8_UNORM);
-                    if (m_vrMenu.RenderIfDirty(bgra, m_vrMenuPixels)) {
-                        uint32_t idx = 0;
-                        XrSwapchainImageAcquireInfo acq{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
-                        XrSwapchainImageWaitInfo wait{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
-                        wait.timeout = XR_INFINITE_DURATION;
-                        if (XR_SUCCEEDED(xrAcquireSwapchainImage(m_vrMenuSwapchain, &acq, &idx)) &&
-                            XR_SUCCEEDED(xrWaitSwapchainImage(m_vrMenuSwapchain, &wait))) {
-                            if (idx < m_vrMenuImages.size() && m_vrMenuImages[idx] && m_d3d11Context) {
-                                m_d3d11Context->UpdateSubresource(
-                                    m_vrMenuImages[idx], 0, nullptr, m_vrMenuPixels.data(), VrSettingsMenu::kWidth * 4, 0);
-                                uploaded = true;
-                            }
-                            XrSwapchainImageReleaseInfo rel{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-                            xrReleaseSwapchainImage(m_vrMenuSwapchain, &rel);
-                        }
-                    }
-                }
-                (void)uploaded;
-                vrMenuQuad.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT |
-                                        XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT;
-                vrMenuQuad.space         = m_baseSpace;
-                vrMenuQuad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
-                vrMenuQuad.subImage.swapchain       = m_vrMenuSwapchain;
-                vrMenuQuad.subImage.imageRect       = XrRect2Di{{0, 0}, {static_cast<int32_t>(VrSettingsMenu::kWidth),
-                                                                          static_cast<int32_t>(VrSettingsMenu::kHeight)}};
-                vrMenuQuad.subImage.imageArrayIndex = 0;
-                vrMenuQuad.pose = m_vrMenuPose;
-                vrMenuQuad.size = XrExtent2Df{kVrMenuWidthM, kVrMenuHeightM};
-                layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&vrMenuQuad);
             }
             submitLayer = true;
             m_submittedStereoFrames.fetch_add(1, std::memory_order_relaxed);
@@ -1195,6 +1193,18 @@ void OpenXRManager::LocateAll(XrTime time) {
     Locate(m_aimSpaces[1], time, s.rightAim);
     Locate(m_gripSpaces[1], time, s.rightGrip);
 
+    // Optional head-relative eye gaze (XR_EXT_eye_gaze_interaction)
+    m_eyeGazeValid = false;
+    if (m_eyeGazeSpace && m_viewSpace) {
+        XrSpaceLocation gloc{XR_TYPE_SPACE_LOCATION};
+        if (XR_SUCCEEDED(xrLocateSpace(m_eyeGazeSpace, m_viewSpace, time, &gloc)) &&
+            (gloc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) != 0 &&
+            (gloc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT) != 0) {
+            m_eyeGazeViewPose = gloc.pose;
+            m_eyeGazeValid    = true;
+        }
+    }
+
     // Phase 4: Query OpenXR controller action states (Left/Right Thumbsticks, Triggers, Grips, Jump)
     const auto& cfg = samu::config::Get();
     auto queryVec2 = [&](XrAction act, XrPath subPath, XrVector2f& outVec, bool& anyActive) {
@@ -1241,7 +1251,6 @@ void OpenXRManager::LocateAll(XrTime time) {
     queryBool(m_jumpButtonAction,    m_handPaths[1], s.input.jumpButtonPressed, s.input.active);
     queryBool(m_menuButtonAction,    m_handPaths[0], s.input.menuButtonPressed,   s.input.active);
     queryBool(m_menuButtonAction,    m_handPaths[1], s.input.menuButtonPressed,   s.input.active);
-    queryBool(m_vrMenuButtonAction,  m_handPaths[1], s.input.vrMenuButtonPressed, s.input.active);
     queryBool(m_sprintClickAction,   m_handPaths[0], s.input.leftThumbstickClickPressed, s.input.active);
 
     s.input.rightTriggerPressed = (s.input.rightTrigger >= cfg.triggerThreshold);
@@ -1267,7 +1276,8 @@ void OpenXRManager::LocateAll(XrTime time) {
             s.views[eye].fov        = xrViews[eye].fov;
             s.views[eye].projMatrix = math::ComposeAsymmetricProjectionLH(
                 xrViews[eye].fov, cfg.nearClipUU, cfg.farClipUU);
-            ClampedEyeExtent(m_viewConfigs[eye], s.views[eye].width, s.views[eye].height);
+            ClampedEyeExtent(m_viewConfigs[eye], m_maxSwapchainW, m_maxSwapchainH,
+                             s.views[eye].width, s.views[eye].height);
         }
         const float dx = xrViews[1].pose.position.x - xrViews[0].pose.position.x;
         const float dy = xrViews[1].pose.position.y - xrViews[0].pose.position.y;

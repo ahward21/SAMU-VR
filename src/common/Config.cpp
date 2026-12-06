@@ -4,16 +4,20 @@
 #include <windows.h>
 #include <atomic>
 #include <cstdio>
+#include <mutex>
 #include <share.h>
 
 namespace samu::config {
 namespace {
 
 Settings           g_settings{};
+std::mutex         g_loadMutex;
 std::atomic<bool>  g_loaded{false};
 std::atomic<bool>  g_cameraLockSuppressor{true};
 std::atomic<int>   g_stereoMode{0};
 std::atomic<bool>  g_matchRenderPose{true};
+std::atomic<float> g_resolutionScale{1.0f};
+std::atomic<float> g_flatScreenDistanceM{2.5f};
 std::atomic<float> g_viewScale{1.0f};
 std::atomic<float> g_imageSharpness{0.55f};
 std::atomic<float> g_hudTextLift{0.82f};
@@ -55,14 +59,15 @@ void WriteDefaultIniIfMissing(const std::wstring& path) {
         "; Blocks scripted camera pitch/roll animations and shakes during grapple swings, charges, and landings.\n"
         "CameraLockSuppressor=1\n"
         "SuppressPitchRoll=1\n"
-        "; Virtual-Key codes: 117 = F6 (toggle Camera-Lock Suppressor), 118 = F7 (recenter HMD), 121 = F10 (VR settings menu)\n"
+        "; Virtual-Key codes: 117 = F6 (toggle Camera-Lock Suppressor), 118 = F7 (recenter HMD)\n"
         "ToggleSuppressorVKey=117\n"
         "RecenterVKey=118\n"
-        "OpenVrMenuVKey=121\n"
         "\n"
         "[Stereo]\n"
         "; Enables the DX9-to-DX11 shared texture stereo pipeline and OpenXR xrEndFrame layer submission.\n"
         "EnableStereo=1\n"
+        "; Upgrade D3D9 to D3D9Ex with D3DPOOL_MANAGED emulation for zero-copy GPU-to-GPU WDDM sharing (huge FPS boost).\n"
+        "EnableD3D9ExZeroCopy=1\n"
         "SideBySideCompanionWindow=0\n"
         "; 0 = Mono (full-rate smooth both eyes), 1 = AFR alternate-frame stereo (real depth; each eye updates every other frame)\n"
         "StereoMode=0\n"
@@ -76,9 +81,13 @@ void WriteDefaultIniIfMissing(const std::wstring& path) {
         "TargetFrameRate=120\n"
         "; Disable desktop vsync so the monitor refresh rate can't cap the game below the headset rate\n"
         "DisableVSync=1\n"
-        "; Game render resolution height, applied via 'setres' at the headset's per-eye aspect (square on most HMDs).\n"
-        "; -1 = auto (eye height, max 90%% of desktop height), 0 = keep the game's own resolution, >0 = explicit height\n"
+        "; Pace UE3 frames 1:1 to OpenXR's HMD refresh rate in VR to eliminate 120Hz-vs-90Hz head-turn beat judder\n"
+        "SyncToOpenXR=1\n"
+        "; Game render resolution height, applied via 'setres' at the headset's per-eye aspect.\n"
+        "; -1 = auto (full native OpenXR recommended resolution * ResolutionScale), 0 = keep game's own, >0 = explicit height\n"
         "RenderHeight=-1\n"
+        "; Render resolution scale multiplier (0.70 .. 1.50; 1.0 = full native HMD resolution)\n"
+        "ResolutionScale=1.0\n"
         "\n"
         "[Display]\n"
         "; Mode: 0 = Auto (flat virtual screen in menus/loading, immersive in gameplay), 1 = Always flat, 2 = Always immersive\n"
@@ -133,6 +142,7 @@ int ReadInt(const wchar_t* section, const wchar_t* key, int defVal, const wchar_
 } // namespace
 
 const Settings& Load() {
+    std::lock_guard lock(g_loadMutex);
     std::wstring localIni = samu::log::ModuleDirectory() + L"\\samu_vr.ini";
     WriteDefaultIniIfMissing(localIni);
 
@@ -158,9 +168,9 @@ const Settings& Load() {
     g_settings.suppressPitchRoll    = ReadInt(L"Comfort", L"SuppressPitchRoll", 1, p) != 0;
     g_settings.toggleSuppressorVKey = ReadInt(L"Comfort", L"ToggleSuppressorVKey", 0x75, p);
     g_settings.recenterVKey         = ReadInt(L"Comfort", L"RecenterVKey", 0x76, p);
-    g_settings.openVrMenuVKey       = ReadInt(L"Comfort", L"OpenVrMenuVKey", 0x79, p);
 
     g_settings.enableStereo         = ReadInt(L"Stereo", L"EnableStereo", 1, p) != 0;
+    g_settings.enableD3D9ExZeroCopy = ReadInt(L"Stereo", L"EnableD3D9ExZeroCopy", 1, p) != 0;
     g_settings.sbsCompanionWindow   = ReadInt(L"Stereo", L"SideBySideCompanionWindow", 0, p) != 0;
     g_settings.stereoMode           = ReadInt(L"Stereo", L"StereoMode", 0, p) == 1 ? 1 : 0;
     g_settings.toggleStereoVKey     = ReadInt(L"Stereo", L"ToggleStereoVKey", 0x78, p);
@@ -168,10 +178,16 @@ const Settings& Load() {
 
     g_settings.targetFrameRate      = ReadFloat(L"Performance", L"TargetFrameRate", 120.0f, p);
     g_settings.disableVSync         = ReadInt(L"Performance", L"DisableVSync", 1, p) != 0;
+    g_settings.syncToOpenXR         = ReadInt(L"Performance", L"SyncToOpenXR", 1, p) != 0;
     g_settings.renderHeight         = ReadInt(L"Performance", L"RenderHeight", -1, p);
+    g_settings.resolutionScale      = ReadFloat(L"Performance", L"ResolutionScale", 1.0f, p);
+    if (g_settings.resolutionScale < 0.70f) g_settings.resolutionScale = 0.70f;
+    if (g_settings.resolutionScale > 1.50f) g_settings.resolutionScale = 1.50f;
 
     g_settings.displayMode          = ReadInt(L"Display", L"Mode", 0, p);
     g_settings.flatScreenDistanceM  = ReadFloat(L"Display", L"FlatScreenDistanceM", 2.5f, p);
+    if (g_settings.flatScreenDistanceM < 1.0f) g_settings.flatScreenDistanceM = 1.0f;
+    if (g_settings.flatScreenDistanceM > 6.0f) g_settings.flatScreenDistanceM = 6.0f;
     g_settings.flatScreenWidthM     = ReadFloat(L"Display", L"FlatScreenWidthM", 3.2f, p);
     g_settings.gameFovDeg           = ReadFloat(L"Display", L"GameFovDeg", 0.0f, p);
     g_settings.viewScale            = ReadFloat(L"Display", L"ViewScale", 1.0f, p);
@@ -205,6 +221,8 @@ const Settings& Load() {
     g_cameraLockSuppressor.store(g_settings.cameraLockSuppressor, std::memory_order_release);
     g_stereoMode.store(g_settings.stereoMode, std::memory_order_release);
     g_matchRenderPose.store(g_settings.matchRenderPose, std::memory_order_release);
+    g_resolutionScale.store(g_settings.resolutionScale, std::memory_order_release);
+    g_flatScreenDistanceM.store(g_settings.flatScreenDistanceM, std::memory_order_release);
     g_viewScale.store(g_settings.viewScale, std::memory_order_release);
     g_imageSharpness.store(g_settings.imageSharpness, std::memory_order_release);
     g_hudTextLift.store(g_settings.hudTextLift, std::memory_order_release);
@@ -269,6 +287,28 @@ void SetMatchRenderPose(bool enabled) {
 
 bool IsMatchRenderPoseEnabled() {
     return g_matchRenderPose.load(std::memory_order_relaxed);
+}
+
+void SetResolutionScale(float scale) {
+    if (scale < 0.70f) scale = 0.70f;
+    if (scale > 1.50f) scale = 1.50f;
+    g_resolutionScale.store(scale, std::memory_order_release);
+    g_settings.resolutionScale = scale;
+}
+
+float GetResolutionScale() {
+    return g_resolutionScale.load(std::memory_order_relaxed);
+}
+
+void SetFlatScreenDistanceM(float meters) {
+    if (meters < 1.0f) meters = 1.0f;
+    if (meters > 6.0f) meters = 6.0f;
+    g_flatScreenDistanceM.store(meters, std::memory_order_release);
+    g_settings.flatScreenDistanceM = meters;
+}
+
+float GetFlatScreenDistanceM() {
+    return g_flatScreenDistanceM.load(std::memory_order_relaxed);
 }
 
 void SetViewScale(float scale) {
@@ -396,6 +436,8 @@ bool SaveSettings() {
     ok &= writeInt(L"Comfort", L"CameraLockSuppressor", IsCameraLockSuppressorEnabled() ? 1 : 0);
     ok &= writeInt(L"Stereo", L"StereoMode", GetStereoMode());
     ok &= writeInt(L"Stereo", L"MatchRenderPose", IsMatchRenderPoseEnabled() ? 1 : 0);
+    ok &= writeFloat(L"Performance", L"ResolutionScale", GetResolutionScale(), L"%.2f");
+    ok &= writeFloat(L"Display", L"FlatScreenDistanceM", GetFlatScreenDistanceM(), L"%.2f");
     ok &= writeFloat(L"Display", L"ViewScale", GetViewScale(), L"%.2f");
     ok &= writeFloat(L"Display", L"ImageSharpness", GetImageSharpness(), L"%.2f");
     ok &= writeFloat(L"Display", L"HudTextLift", GetHudTextLift(), L"%.2f");

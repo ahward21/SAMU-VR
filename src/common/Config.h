@@ -23,10 +23,10 @@ struct Settings {
     bool  suppressPitchRoll    = true;       // Lock out non-HMD pitch/roll on PlayerController/Camera
     int   toggleSuppressorVKey = 0x75;       // VK_F6 (117) toggles Camera-Lock Suppressor live
     int   recenterVKey         = 0x76;       // VK_F7 (118) recenters HMD yaw & roomscale origin
-    int   openVrMenuVKey       = 0x79;       // VK_F10 (121) toggles the in-headset VR Settings Menu
 
     // [Stereo]
     bool  enableStereo         = true;       // Enable DX9-to-DX11 shared texture stereo submission
+    bool  enableD3D9ExZeroCopy = true;       // Upgrade D3D9 -> D3D9Ex with D3DPOOL_MANAGED shim for zero-copy WDDM GPU sharing
     bool  sbsCompanionWindow   = false;      // Draw side-by-side stereo preview in desktop window
     int   stereoMode           = 0;          // 0 = Mono (full-rate smooth both eyes), 1 = AFR (alternate-frame stereo: L/R eye on alternating game frames)
     int   toggleStereoVKey     = 0x78;       // VK_F9 (120) toggles Mono <-> AFR stereo live
@@ -35,7 +35,9 @@ struct Settings {
     // [Performance]
     float targetFrameRate      = 120.0f;     // Raises UE3's smoothed frame-rate cap (default 62 Hz) above the HMD rate; 0 = leave the game's setting
     bool  disableVSync         = true;       // Force D3DPRESENT_INTERVAL_IMMEDIATE so the desktop monitor's refresh rate can't cap the game
-    int   renderHeight         = -1;         // Game backbuffer height via "setres" at the HMD eye aspect: -1 = auto, 0 = leave game's, >0 = explicit
+    bool  syncToOpenXR         = true;       // Pace UE3 frames 1:1 to OpenXR xrWaitFrame poses in Mono VR (eliminates 120 vs 90 Hz beat judder)
+    int   renderHeight         = -1;         // Game backbuffer height via "setres" at the HMD eye aspect: -1 = auto (recommended * resolutionScale), 0 = leave game's, >0 = explicit
+    float resolutionScale      = 1.0f;       // 0.70 .. 1.50: multiplier on OpenXR recommended per-eye render resolution (default 1.0 = full native)
 
     // [Display]
     int   displayMode          = 0;          // 0 = Auto (flat screen in menus/loading, immersive in gameplay), 1 = Always flat, 2 = Always immersive
@@ -70,7 +72,7 @@ const Settings& Load();
 // Thread-safe access to current runtime settings.
 const Settings& Get();
 
-// Runtime setters & getters (updated live by the in-headset VR Settings Menu).
+// Runtime setters & getters (updated live by the native Options -> VR Options menu).
 void  SetCameraLockSuppressor(bool enabled);
 bool  IsCameraLockSuppressorEnabled();
 
@@ -79,6 +81,12 @@ int   GetStereoMode();
 
 void  SetMatchRenderPose(bool enabled);
 bool  IsMatchRenderPoseEnabled();
+
+void  SetResolutionScale(float scale);
+float GetResolutionScale();
+
+void  SetFlatScreenDistanceM(float meters);
+float GetFlatScreenDistanceM();
 
 void  SetViewScale(float scale);
 float GetViewScale();

@@ -793,15 +793,22 @@ void DoLaunchGame() {
     }
 
     SetFeedback(L"Launching game...");
+    AllowSetForegroundWindow(ASFW_ANY);
     std::wstring lower = g_app.win32Dir;
     std::transform(lower.begin(), lower.end(), lower.begin(), ::towlower);
     if (lower.find(L"\\steamapps\\") != std::wstring::npos) {
         std::wstring uri = std::wstring(L"steam://rungameid/") + kSteamAppId;
         HINSTANCE r = ShellExecuteW(g_app.hwnd, L"open", uri.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-        if (reinterpret_cast<INT_PTR>(r) > 32) return;
+        if (reinterpret_cast<INT_PTR>(r) > 32) {
+            ShowWindow(g_app.hwnd, SW_MINIMIZE);
+            return;
+        }
     }
     std::wstring exePath = g_app.win32Dir + L"\\" + kGameExeName;
-    ShellExecuteW(g_app.hwnd, L"open", exePath.c_str(), nullptr, g_app.win32Dir.c_str(), SW_SHOWNORMAL);
+    HINSTANCE r = ShellExecuteW(g_app.hwnd, L"open", exePath.c_str(), nullptr, g_app.win32Dir.c_str(), SW_SHOWNORMAL);
+    if (reinterpret_cast<INT_PTR>(r) > 32) {
+        ShowWindow(g_app.hwnd, SW_MINIMIZE);
+    }
 }
 
 void DoUninstall() {
@@ -940,7 +947,7 @@ void CreateControls(HWND hwnd) {
     mkBtn(L"Uninstall",    356, 212, 92,  40, IDC_BTN_UNINSTALL);
 
     // Quiet footer feedback + controls reminder
-    mk(L"STATIC", L"In-game VR menu: Click Right Stick (R3) or press F10", SS_LEFT, 24, 268, 424, 16, IDC_LBL_FEEDBACK, g_app.fontSmall);
+    mk(L"STATIC", L"In-game VR settings: Options -> VR", SS_LEFT, 24, 268, 424, 16, IDC_LBL_FEEDBACK, g_app.fontSmall);
 }
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {

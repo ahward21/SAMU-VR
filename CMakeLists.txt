@@ -54,12 +54,12 @@ target_compile_options(samu_common PUBLIC /W4 /permissive- /utf-8)
 
 # ---------------- vr_core (OpenXR + DX9-to-DX11 stereo rendering; NO ue3_bridge deps) ----------------
 add_library(vr_core STATIC
+    src/vr_core/D3D9ExShim.cpp
+    src/vr_core/D3D9ExShim.h
     src/vr_core/DX9DX11Bridge.cpp
     src/vr_core/DX9DX11Bridge.h
     src/vr_core/OpenXRManager.cpp
     src/vr_core/OpenXRManager.h
-    src/vr_core/VrSettingsMenu.cpp
-    src/vr_core/VrSettingsMenu.h
     src/vr_core/XrMath.h)
 target_link_libraries(vr_core PUBLIC samu_common openxr_loader minhook d3d11 dxgi gdi32)
 target_compile_definitions(vr_core PUBLIC XR_USE_PLATFORM_WIN32 XR_USE_GRAPHICS_API_D3D11)

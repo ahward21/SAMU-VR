@@ -1,5 +1,6 @@
 #include "proxy/D3D9Proxy.h"
 #include "proxy/ModThread.h"
+#include "vr_core/DX9DX11Bridge.h"
 #include "common/Log.h"
 
 #include <windows.h>
@@ -28,6 +29,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
     }
     case DLL_PROCESS_DETACH:
         LOG_INFO("SAMU-VR d3d9 proxy detaching (process terminating=%s).", reserved ? "yes" : "no");
+        if (reserved) vr::DX9DX11Bridge::NotifyProcessTerminating();
         samu::proxy::SignalModThreadStop();
         samu::proxy::UnloadRealD3D9();
         samu::log::Shutdown();

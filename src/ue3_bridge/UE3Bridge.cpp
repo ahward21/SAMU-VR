@@ -136,6 +136,8 @@ std::atomic<int32_t>  g_weaponFnameIdx{-1};
 std::atomic<int32_t>  g_grappleGunFnameIdx{-1};
 std::atomic<int32_t>  g_playerInputFnameIdx{-1};
 std::atomic<int32_t>  g_skelMeshCompFnameIdx{-1};
+std::atomic<int32_t>  g_gfxMenuFnameIdx{-1};
+std::atomic<bool>     g_recenterVirtualScreenReq{false};
 std::atomic<uint64_t> g_totalEvents{0};
 std::atomic<uint64_t> g_playerTicks{0};
 std::atomic<uint64_t> g_cameraDecoupleUpdates{0};
@@ -217,6 +219,7 @@ uint32_t    g_appliedResEpoch = 0;
 std::atomic<int>      g_requestedResW{0};
 std::atomic<int>      g_requestedResH{0};
 std::atomic<uint32_t> g_requestedResEpoch{0};
+std::atomic<int>      g_nativeEyeHeight{2160};
 std::atomic<DWORD> g_gameThreadId{0};
 std::atomic<bool>  g_renderPairingExact{false};
 std::atomic<bool>  g_presentObserved{false};
@@ -2356,9 +2359,49 @@ void DisableGameMotionBlur() {
              }) {
             disableBoolSetting(s);
         }
+
+        // Ensure textures run at High detail (2) so distant surfaces aren't down-mipped in VR.
+        UFunction* fnGetTex = FindFunction("GetTextureDetail", "ASAMUSystemSettingsManager");
+        UFunction* fnSetTex = FindFunction("SetTextureDetail", "ASAMUSystemSettingsManager");
+        if (fnGetTex && fnGetTex->ParmsSize >= 1 && fnGetTex->ParmsSize <= 4 &&
+            fnSetTex && fnSetTex->ParmsSize >= 1 && fnSetTex->ParmsSize <= 4) {
+            uint32_t curTex = 0;
+            g_origProcessEvent(mgr, fnGetTex, &curTex, nullptr);
+            if ((curTex & 0xFFu) < 2u) {
+                uint32_t highTex = 2u;
+                g_origProcessEvent(mgr, fnSetTex, &highTex, nullptr);
+                LOG_INFO("UE3Bridge: TextureDetail upgraded %u -> 2 (High) for crisp VR textures.", curTex & 0xFFu);
+            }
+        }
+
+        // Since we disable blurry post-process FXAA3 below, default fresh 1x configs to 4x hardware MSAA once
+        // so geometry edges remain clean without smearing texture detail.
+        static bool s_msaaBaselineApplied = false;
+        if (!s_msaaBaselineApplied) {
+            s_msaaBaselineApplied = true;
+            UFunction* fnGetInt = FindFunction("GetIntSetting", "ASAMUSystemSettingsManager");
+            UFunction* fnSetInt = FindFunction("SetIntSetting", "ASAMUSystemSettingsManager");
+            if (fnGetInt && fnGetInt->ParmsSize == 0x14 && fnSetInt && fnSetInt->ParmsSize == 0x14) {
+                static wchar_t kMsaa[] = L"MaxMultiSamples";
+                struct { FString Name; int32_t Out; uint32_t Ret; } gi{};
+                gi.Name.Data = kMsaa; gi.Name.Num = 16; gi.Name.Max = 16;
+                g_origProcessEvent(mgr, fnGetInt, &gi, nullptr);
+                if (gi.Ret && gi.Out <= 1) {
+                    static wchar_t kAllowMsaa[] = L"bAllowD3d9MSAA";
+                    struct { FString Name; uint32_t Val; uint32_t Ret; } sb{};
+                    sb.Name.Data = kAllowMsaa; sb.Name.Num = 15; sb.Name.Max = 15; sb.Val = 1;
+                    g_origProcessEvent(mgr, fnSet, &sb, nullptr);
+
+                    struct { FString Name; int32_t Val; uint32_t Ret; } si{};
+                    si.Name.Data = kMsaa; si.Name.Num = 16; si.Name.Max = 16; si.Val = 4;
+                    g_origProcessEvent(mgr, fnSetInt, &si, nullptr);
+                    LOG_INFO("UE3Bridge: enabled 4x hardware MSAA baseline (was %dx) to replace blurry FXAA3.", gi.Out);
+                }
+            }
+        }
     }
 
-    // Tame live post-process chain effects so head-turns don't trigger sudden brightness/vignette shifts.
+    // Tame live post-process chain effects so head-turns stay crisp and free of FXAA3 blur, film grain, or vignette.
     static std::atomic<int32_t> s_ppIdx{-1};
     static std::atomic<int32_t> s_aoIdx{-1};
     static std::atomic<int32_t> s_mbIdx{-1};
@@ -2380,13 +2423,40 @@ void DisableGameMotionBlur() {
         std::string lower = path;
         std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 
+        bool disableMatEffect = false;
+        std::string matPath;
+        if (HasSuperClassNamed(obj->Class, s_matIdx, "MaterialEffect")) {
+            if (UProperty* pMat = FindPropertyInClassChain(obj->Class, "Material", "ObjectProperty")) {
+                UObject* matObj = *reinterpret_cast<UObject* const*>(reinterpret_cast<const uint8_t*>(obj) + pMat->Offset);
+                if (IsLiveUObject(matObj)) {
+                    matPath = SdkDumper::GetFullObjectPath(g_gnames, matObj);
+                    std::string matLower = matPath;
+                    std::transform(matLower.begin(), matLower.end(), matLower.begin(),
+                                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                    // Startup.upk uses UDK_LUT.M_Vingette_INST (misspelled) and UDK_LUT.FilmGrain.M_FilmGrain_INST.
+                    if (matLower.find("vignette") != std::string::npos ||
+                        matLower.find("vingette") != std::string::npos ||
+                        matLower.find("grain") != std::string::npos ||
+                        matLower.find("blur") != std::string::npos) {
+                        disableMatEffect = true;
+                    }
+                }
+            }
+            if (lower.find("vignette") != std::string::npos ||
+                lower.find("vingette") != std::string::npos ||
+                lower.find("grain") != std::string::npos ||
+                lower.find("blur") != std::string::npos) {
+                disableMatEffect = true;
+            }
+        }
+
         if (HasSuperClassNamed(obj->Class, s_aoIdx, "AmbientOcclusionEffect") ||
             HasSuperClassNamed(obj->Class, s_mbIdx, "MotionBlurEffect") ||
-            (HasSuperClassNamed(obj->Class, s_matIdx, "MaterialEffect") &&
-             (lower.find("vignette") != std::string::npos || lower.find("blur") != std::string::npos))) {
+            disableMatEffect) {
             if (wasShown) {
                 *bits &= ~showProp->BitMask;
-                LOG_INFO("UE3Bridge: PostProcessEffect disabled: %s", path.c_str());
+                LOG_INFO("UE3Bridge: PostProcessEffect disabled: %s%s%s",
+                         path.c_str(), matPath.empty() ? "" : " -> Material=", matPath.c_str());
             }
             continue;
         }
@@ -2401,6 +2471,23 @@ void DisableGameMotionBlur() {
             }
         }
         if (wasShown && HasSuperClassNamed(obj->Class, s_uberIdx, "UberPostProcessEffect")) {
+            // Keep the game's cooked PostProcessAAType (FXAA3) intact: UE3 DX9 renders into HDR
+            // FloatingPointRenderTargets where D3D9 hardware MSAA does not anti-alias scene geometry edges.
+            // At native 2160p+ with 9-tap CAS sharpening, FXAA3 eliminates jagged silhouettes cleanly.
+            if (auto* pGrainEn = static_cast<UBoolProperty*>(FindPropertyInClassChain(obj->Class, "bEnableImageGrain", "BoolProperty"))) {
+                auto* gb = reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(obj) + pGrainEn->Offset);
+                if ((*gb & pGrainEn->BitMask) != 0) {
+                    *gb &= ~pGrainEn->BitMask;
+                    LOG_INFO("UE3Bridge: %s bEnableImageGrain 1 -> 0", path.c_str());
+                }
+            }
+            if (UProperty* pGrainSc = FindPropertyInClassChain(obj->Class, "SceneImageGrainScale", "FloatProperty")) {
+                auto* v = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(obj) + pGrainSc->Offset);
+                if (*v > 0.0f) {
+                    LOG_INFO("UE3Bridge: %s SceneImageGrainScale %.3f -> 0.0", path.c_str(), *v);
+                    *v = 0.0f;
+                }
+            }
             if (UProperty* pLarge = FindPropertyInClassChain(obj->Class, "BloomWeightLarge", "FloatProperty")) {
                 auto* v = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(obj) + pLarge->Offset);
                 if (*v > 0.15f) {
@@ -2456,9 +2543,187 @@ void ApplyFrameRateCap() {
              wasSmooth ? 1 : 0, oldMax, target, smoothProp->Offset, maxProp->Offset);
 }
 
+// Surgical Win32 display-limit override active ONLY on the game thread during our own
+// `setres WxHw` call so UE3's FWindowsViewport::Resize does not clamp 2160x2160w down
+// to the desktop monitor's work-area height (1392 - 29 = 1363px on a 1440p monitor).
+using PFN_SystemParametersInfoW = BOOL(WINAPI*)(UINT, UINT, PVOID, UINT);
+using PFN_GetMonitorInfoW       = BOOL(WINAPI*)(HMONITOR, LPMONITORINFO);
+using PFN_GetSystemMetrics      = int(WINAPI*)(int);
+
+PFN_SystemParametersInfoW g_origSpiW            = nullptr;
+PFN_GetMonitorInfoW       g_origGetMonitorInfoW = nullptr;
+PFN_GetSystemMetrics      g_origGetSystemMetrics = nullptr;
+std::atomic<bool>         g_setResHooksInstalled{false};
+std::atomic<DWORD>        g_setResOverrideTid{0};
+
+BOOL WINAPI Detour_SystemParametersInfoW(UINT uiAction, UINT uiParam, PVOID pvParam, UINT fWinIni) {
+    BOOL ok = g_origSpiW ? g_origSpiW(uiAction, uiParam, pvParam, fWinIni) : FALSE;
+    if (ok && uiAction == SPI_GETWORKAREA && pvParam &&
+        g_setResOverrideTid.load(std::memory_order_acquire) == GetCurrentThreadId()) {
+        auto* rc = static_cast<RECT*>(pvParam);
+        rc->left   = 0;
+        rc->top    = 0;
+        rc->right  = 4096;
+        rc->bottom = 4096;
+    }
+    return ok;
+}
+
+BOOL WINAPI Detour_GetMonitorInfoW(HMONITOR hMonitor, LPMONITORINFO lpmi) {
+    BOOL ok = g_origGetMonitorInfoW ? g_origGetMonitorInfoW(hMonitor, lpmi) : FALSE;
+    if (ok && lpmi &&
+        g_setResOverrideTid.load(std::memory_order_acquire) == GetCurrentThreadId()) {
+        lpmi->rcMonitor = RECT{0, 0, 4096, 4096};
+        lpmi->rcWork    = RECT{0, 0, 4096, 4096};
+    }
+    return ok;
+}
+
+int WINAPI Detour_GetSystemMetrics(int nIndex) {
+    if (g_setResOverrideTid.load(std::memory_order_acquire) == GetCurrentThreadId()) {
+        switch (nIndex) {
+        case SM_CXSCREEN:
+        case SM_CYSCREEN:
+        case SM_CXFULLSCREEN:
+        case SM_CYFULLSCREEN:
+        case SM_CXVIRTUALSCREEN:
+        case SM_CYVIRTUALSCREEN:
+        case SM_CXMAXTRACK:
+        case SM_CYMAXTRACK:
+            return 4096;
+        default:
+            break;
+        }
+    }
+    return g_origGetSystemMetrics ? g_origGetSystemMetrics(nIndex) : 0;
+}
+
+void EnsureSetResUnclampHooksInstalled() {
+    if (g_setResHooksInstalled.load(std::memory_order_relaxed)) return;
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if (!user32) return;
+    MH_Initialize();
+    auto hook = [&](const char* name, void* detour, void** orig) {
+        if (void* tgt = reinterpret_cast<void*>(GetProcAddress(user32, name))) {
+            if (MH_CreateHook(tgt, detour, orig) == MH_OK) {
+                MH_EnableHook(tgt);
+            }
+        }
+    };
+    hook("SystemParametersInfoW", reinterpret_cast<void*>(&Detour_SystemParametersInfoW),
+         reinterpret_cast<void**>(&g_origSpiW));
+    hook("GetMonitorInfoW", reinterpret_cast<void*>(&Detour_GetMonitorInfoW),
+         reinterpret_cast<void**>(&g_origGetMonitorInfoW));
+    hook("GetSystemMetrics", reinterpret_cast<void*>(&Detour_GetSystemMetrics),
+         reinterpret_cast<void**>(&g_origGetSystemMetrics));
+    g_setResHooksInstalled.store(true, std::memory_order_release);
+    LOG_INFO("UE3Bridge: installed Win32 setres work-area unclamp hooks (SPI_GETWORKAREA / GetMonitorInfoW / GetSystemMetrics).");
+}
+
+// RAII guard that temporarily expands UE3's startup-cached desktop work-area and virtual-screen RECTs
+// (populated once at engine init via SPI_GETWORKAREA / GetSystemMetrics and read in FWindowsViewport::Resize
+// to clamp windowed setres down to monitor height - titlebar, e.g. 1363x1363 on a 1440p monitor).
+// Verifies the cached globals against live Win32 metrics before touching memory so it is 100% binary-safe.
+struct ScopedUe3WorkAreaUnclamp {
+    RECT* pWork = nullptr;
+    RECT* pVirt = nullptr;
+    RECT  savedWork{};
+    RECT  savedVirt{};
+    bool  active = false;
+
+    ScopedUe3WorkAreaUnclamp() {
+        if (!g_moduleBase) return;
+        constexpr uintptr_t kRvaWorkArea   = 0x0274A9C0; // VA 0x02B4A9C0 (SPI_GETWORKAREA RECT)
+        constexpr uintptr_t kRvaVirtScreen = 0x0274A9D0; // VA 0x02B4A9D0 (SM_X/Y/CX/CYVIRTUALSCREEN RECT)
+        constexpr uintptr_t kRvaScreenW    = 0x0274AA10; // VA 0x02B4AA10 (SM_CXSCREEN)
+        constexpr uintptr_t kRvaScreenH    = 0x0274AA14; // VA 0x02B4AA14 (SM_CYSCREEN)
+
+        auto* work = reinterpret_cast<RECT*>(g_moduleBase + kRvaWorkArea);
+        auto* virt = reinterpret_cast<RECT*>(g_moduleBase + kRvaVirtScreen);
+        auto* scrW = reinterpret_cast<int32_t*>(g_moduleBase + kRvaScreenW);
+        auto* scrH = reinterpret_cast<int32_t*>(g_moduleBase + kRvaScreenH);
+
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(work, &mbi, sizeof(mbi)) == 0 || mbi.State != MEM_COMMIT ||
+            (mbi.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY)) == 0) {
+            return;
+        }
+        const uintptr_t regionEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        if (reinterpret_cast<uintptr_t>(scrH + 1) > regionEnd) return;
+
+        RECT realWork{};
+        const BOOL gotWork = g_origSpiW ? g_origSpiW(SPI_GETWORKAREA, 0, &realWork, 0)
+                                        : SystemParametersInfoW(SPI_GETWORKAREA, 0, &realWork, 0);
+        const int realW = g_origGetSystemMetrics ? g_origGetSystemMetrics(SM_CXSCREEN) : GetSystemMetrics(SM_CXSCREEN);
+        const int realH = g_origGetSystemMetrics ? g_origGetSystemMetrics(SM_CYSCREEN) : GetSystemMetrics(SM_CYSCREEN);
+
+        const bool screenMatch = (*scrW == realW && *scrH == realH);
+        const bool workMatch   = gotWork && (work->left == realWork.left && work->top == realWork.top &&
+                                             work->right == realWork.right && work->bottom == realWork.bottom);
+        if (!screenMatch || !workMatch) {
+            static bool s_mismatchLogged = false;
+            if (!s_mismatchLogged) {
+                s_mismatchLogged = true;
+                LOG_WARN("UE3Bridge: cached work-area signature mismatch (mem scr=%dx%d work=[%ld,%ld,%ld,%ld], "
+                         "live scr=%dx%d work=[%ld,%ld,%ld,%ld]); skipping direct unclamp.",
+                         *scrW, *scrH, work->left, work->top, work->right, work->bottom,
+                         realW, realH, realWork.left, realWork.top, realWork.right, realWork.bottom);
+            }
+            return;
+        }
+
+        savedWork = *work;
+        savedVirt = *virt;
+        pWork     = work;
+        pVirt     = virt;
+        *pWork    = RECT{0, 0, 4096, 4096};
+        *pVirt    = RECT{0, 0, 4096, 4096};
+        active    = true;
+
+        static bool s_logged = false;
+        if (!s_logged) {
+            s_logged = true;
+            LOG_INFO("UE3Bridge: unclamped UE3 startup-cached work-area RECT ([%ld,%ld,%ld,%ld] -> 4096x4096) for super-monitor VR setres.",
+                     savedWork.left, savedWork.top, savedWork.right, savedWork.bottom);
+        }
+    }
+
+    ~ScopedUe3WorkAreaUnclamp() {
+        if (active) {
+            *pWork = savedWork;
+            *pVirt = savedVirt;
+        }
+    }
+};
+
+void ApplyPendingRenderResolution(UObject* pcObj) {
+    if (!IsPlayerControllerInstance(pcObj)) return;
+    const int w = g_requestedResW.load(std::memory_order_relaxed);
+    const int h = g_requestedResH.load(std::memory_order_relaxed);
+    const uint32_t epoch = g_requestedResEpoch.load(std::memory_order_relaxed);
+    if (w > 0 && h > 0 && (w != g_appliedResW || h != g_appliedResH || epoch != g_appliedResEpoch)) {
+        g_appliedResW = w;
+        g_appliedResH = h;
+        g_appliedResEpoch = epoch;
+        // Invalidate stale projection measurements so OpenXRManager re-measures cleanly at the new size.
+        g_measValid.store(false, std::memory_order_relaxed);
+        g_measTanH.store(0.0f, std::memory_order_relaxed);
+        g_measTanV.store(0.0f, std::memory_order_relaxed);
+        EnsureSetResUnclampHooksInstalled();
+        wchar_t cmd[64];
+        std::swprintf(cmd, 64, L"setres %dx%dw", w, h);
+        g_setResOverrideTid.store(GetCurrentThreadId(), std::memory_order_release);
+        {
+            ScopedUe3WorkAreaUnclamp unclamp;
+            RunConsoleCommand(pcObj, cmd);
+        }
+        g_setResOverrideTid.store(0, std::memory_order_release);
+    }
+}
+
 // Once per gameplay level / on demand: frame-rate cap, disabling motion blur / DOF / SSAO / radial blur /
-// 1-frame render lag (sharp low-latency head turns), disabling the UE3 rendering thread (exact frame<->pose
-// pairing for AFR + pose-matched submission), and the requested backbuffer resolution.
+// FXAA / MLAA / 1-frame render lag (sharp low-latency head turns), disabling the UE3 rendering thread
+// (exact frame<->pose pairing for AFR + pose-matched submission), and the requested backbuffer resolution.
 void ApplyEngineTweaks(UObject* pcObj, std::string_view mapName) {
     const auto& cfg = samu::config::Get();
     if (g_lastEngineTweakMap != mapName) {
@@ -2475,6 +2740,8 @@ void ApplyEngineTweaks(UObject* pcObj, std::string_view mapName) {
                      L"Scale set AmbientOcclusion False",
                      L"Scale set AllowRadialBlur False",
                      L"Scale set OneFrameThreadLag False",
+                     L"Scale set bAllowPostprocessMLAA False",
+                     L"Scale set bAllowTemporalAA False",
                      L"Scale set MaxAnisotropy 16",
                  }) {
                 RunConsoleCommand(pcObj, cmd);
@@ -2502,21 +2769,7 @@ void ApplyEngineTweaks(UObject* pcObj, std::string_view mapName) {
         }
     }
 
-    const int w = g_requestedResW.load(std::memory_order_relaxed);
-    const int h = g_requestedResH.load(std::memory_order_relaxed);
-    const uint32_t epoch = g_requestedResEpoch.load(std::memory_order_relaxed);
-    if (w > 0 && h > 0 && (w != g_appliedResW || h != g_appliedResH || epoch != g_appliedResEpoch)) {
-        g_appliedResW = w;
-        g_appliedResH = h;
-        g_appliedResEpoch = epoch;
-        // Invalidate stale projection measurements so OpenXRManager re-measures cleanly at the new size.
-        g_measValid.store(false, std::memory_order_relaxed);
-        g_measTanH.store(0.0f, std::memory_order_relaxed);
-        g_measTanV.store(0.0f, std::memory_order_relaxed);
-        wchar_t cmd[64];
-        std::swprintf(cmd, 64, L"setres %dx%d", w, h);
-        RunConsoleCommand(pcObj, cmd);
-    }
+    ApplyPendingRenderResolution(pcObj);
 }
 
 // PlayerTick pre-hook for the gameplay PlayerController: auto-recenter, latch this frame's pose/eye,
@@ -3056,6 +3309,1058 @@ void TryTriggerSdkDump() {
     }
 }
 
+// ---- Native Scaleform "VR Options" Menu inside GFxASAMUMenu (Main Menu & Pause Menu) ----
+// Integrates VR settings natively into the game's normal Options menu using its own Scaleform
+// widgets, fonts, sounds, and tooltips — replacing the separate R3/F10 overlay.
+enum class VrSubmenuPage : int {
+    None       = 0,
+    Main       = 1, // hosted on "graphics" frame
+    Sliders    = 2, // hosted on "audio" frame
+    ComfortHud = 3, // hosted on "graphicsadv" frame
+};
+
+struct NativeMenuRig {
+    bool       resolved = false;
+    UClass*    clsClikWidget = nullptr;
+
+    // GFxObject natives
+    UFunction* fnGetString        = nullptr; // 0x18
+    UFunction* fnSetString        = nullptr; // 0x1C
+    UFunction* fnGetFloat         = nullptr; // 0x10
+    UFunction* fnSetFloat         = nullptr; // 0x10
+    UFunction* fnGetInt           = nullptr; // 0x10
+    UFunction* fnSetInt           = nullptr; // 0x10
+    UFunction* fnGetBool          = nullptr; // 0x10
+    UFunction* fnSetBool          = nullptr; // 0x10
+    UFunction* fnGetObject        = nullptr; // 0x14
+    UFunction* fnSetObject        = nullptr; // 0x10
+    UFunction* fnSetElementObject = nullptr; // 0x08
+    UFunction* fnGetPosition      = nullptr; // 0x0C
+    UFunction* fnSetPosition      = nullptr; // 0x08
+    UFunction* fnSetVisible       = nullptr; // 0x04
+    UFunction* fnGotoAndPlay      = nullptr; // 0x0C
+    UFunction* fnAttachMovie      = nullptr; // 0x24
+
+    // GFxMoviePlayer / GFxASAMUMenu functions
+    UFunction* fnCreateObject     = nullptr; // 0x20
+    UFunction* fnCreateArray      = nullptr; // 0x04
+    UFunction* fnPlaySound        = nullptr; // 0x10
+    UFunction* fnSetUpBtnEvents   = nullptr; // 0x10
+    UFunction* fnGotoAndSavePrev  = nullptr; // 0x14
+    UFunction* fnGotoPrevious     = nullptr; // 0x10
+
+    // Runtime state
+    VrSubmenuPage page            = VrSubmenuPage::None;
+    UObject*      activeMenu      = nullptr;
+    UObject*      attachedBtn     = nullptr;
+    UObject*      attachedBtnMenu = nullptr;
+    bool          attachedWorked  = false;
+    bool          attachAttempted = false;
+    bool          populating      = false;
+    bool          dirty           = false;
+    bool          navigatingVr    = false;
+} g_vrMenu;
+
+std::atomic<bool> g_vrMenuOpenAtomic{false};
+
+void SetVrMenuPage(VrSubmenuPage p) {
+    g_vrMenu.page = p;
+    g_vrMenuOpenAtomic.store(p != VrSubmenuPage::None, std::memory_order_relaxed);
+}
+
+FName FindExistingFName(const char* name) {
+    if (!g_gnames || !g_gnames->Data || !name) return FName{};
+    static std::unordered_map<std::string, FName> s_cache;
+    auto it = s_cache.find(name);
+    if (it != s_cache.end()) return it->second;
+    for (int32_t i = 0; i < g_gnames->Num; ++i) {
+        const FNameEntry* e = g_gnames->Data[i];
+        if (!e || e->IsWide()) continue;
+        if (_stricmp(e->AnsiName, name) == 0) {
+            FName fn{i, 0};
+            s_cache.emplace(name, fn);
+            return fn;
+        }
+    }
+    FName none{};
+    s_cache.emplace(name, none);
+    return none;
+}
+
+void EnsureNativeMenuRigResolved() {
+    if (g_vrMenu.resolved || !g_gobjects || !g_gobjects->Data) return;
+    g_vrMenu.resolved      = true;
+    g_vrMenu.clsClikWidget = FindClassByName("GFxClikWidget");
+
+    auto grab = [](const char* fn, const char* cls, uint16_t expectedSize) -> UFunction* {
+        UFunction* f = FindFunction(fn, cls);
+        if (f && expectedSize != 0 && f->ParmsSize != expectedSize) {
+            LOG_WARN("UE3Bridge: %s.%s ParmsSize=0x%X (expected 0x%X)", cls, fn, f->ParmsSize, expectedSize);
+            return nullptr;
+        }
+        return f;
+    };
+
+    g_vrMenu.fnGetString        = grab("GetString",        "GFxObject",      0x18);
+    g_vrMenu.fnSetString        = grab("SetString",        "GFxObject",      0x1C);
+    g_vrMenu.fnGetFloat         = grab("GetFloat",         "GFxObject",      0x10);
+    g_vrMenu.fnSetFloat         = grab("SetFloat",         "GFxObject",      0x10);
+    g_vrMenu.fnGetInt           = grab("GetInt",           "GFxObject",      0x10);
+    g_vrMenu.fnSetInt           = grab("SetInt",           "GFxObject",      0x10);
+    g_vrMenu.fnGetBool          = grab("GetBool",          "GFxObject",      0x10);
+    g_vrMenu.fnSetBool          = grab("SetBool",          "GFxObject",      0x10);
+    g_vrMenu.fnGetObject        = grab("GetObject",        "GFxObject",      0x14);
+    g_vrMenu.fnSetObject        = grab("SetObject",        "GFxObject",      0x10);
+    g_vrMenu.fnSetElementObject = grab("SetElementObject", "GFxObject",      0x08);
+    g_vrMenu.fnGetPosition      = grab("GetPosition",      "GFxObject",      0x0C);
+    g_vrMenu.fnSetPosition      = grab("SetPosition",      "GFxObject",      0x08);
+    g_vrMenu.fnSetVisible       = grab("SetVisible",       "GFxObject",      0x04);
+    g_vrMenu.fnGotoAndPlay      = grab("GotoAndPlay",      "GFxObject",      0x0C);
+    g_vrMenu.fnAttachMovie      = grab("AttachMovie",      "GFxObject",      0x24);
+    g_vrMenu.fnCreateObject     = grab("CreateObject",     "GFxMoviePlayer", 0x20);
+    g_vrMenu.fnCreateArray      = grab("CreateArray",      "GFxMoviePlayer", 0x04);
+    g_vrMenu.fnPlaySound        = grab("PlaySoundFromTheme", "GFxMoviePlayer", 0x10);
+    g_vrMenu.fnSetUpBtnEvents   = grab("SetUpButtonEvents",  "GFxASAMUMenu",   0x10);
+    g_vrMenu.fnGotoAndSavePrev  = grab("GotoAndSavePrev",    "GFxASAMUMenu",   0x14);
+    g_vrMenu.fnGotoPrevious     = grab("GotoPrevious",       "GFxASAMUMenu",   0x10);
+
+    LOG_INFO("UE3Bridge: Native VR Options menu rig ready (AttachMovie=%p, SetUpBtn=%p, CreateArray=%p, GotoAndSavePrev=%p)",
+             static_cast<void*>(g_vrMenu.fnAttachMovie), static_cast<void*>(g_vrMenu.fnSetUpBtnEvents),
+             static_cast<void*>(g_vrMenu.fnCreateArray), static_cast<void*>(g_vrMenu.fnGotoAndSavePrev));
+}
+
+FString MakeStackFString(std::wstring& storage) {
+    FString fs{};
+    fs.Data = const_cast<wchar_t*>(storage.c_str());
+    fs.Num  = static_cast<int32_t>(storage.size()) + 1;
+    fs.Max  = fs.Num;
+    return fs;
+}
+
+std::string FStringToAnsi(const FString& fs) {
+    if (!fs.Data || fs.Num <= 1 || fs.Num > 2048) return {};
+    std::string out;
+    out.reserve(static_cast<size_t>(fs.Num - 1));
+    for (int32_t i = 0; i < fs.Num - 1; ++i) {
+        const wchar_t wc = fs.Data[i];
+        out.push_back((wc >= 0 && wc < 128) ? static_cast<char>(wc) : '?');
+    }
+    return out;
+}
+
+std::string GfxGetString(UObject* obj, const wchar_t* member) {
+    if (!IsLiveUObject(obj) || !g_vrMenu.fnGetString || !g_origProcessEvent) return {};
+    std::wstring m(member);
+    struct { FString Member; FString ReturnValue; } p{};
+    static_assert(sizeof(p) == 0x18, "GetString parms");
+    p.Member = MakeStackFString(m);
+    g_origProcessEvent(obj, g_vrMenu.fnGetString, &p, nullptr);
+    return FStringToAnsi(p.ReturnValue);
+}
+
+void GfxSetString(UObject* obj, const wchar_t* member, const wchar_t* val) {
+    if (!IsLiveUObject(obj) || !g_vrMenu.fnSetString || !g_origProcessEvent) return;
+    std::wstring m(member), v(val ? val : L"");
+    struct { FString Member; FString S; UObject* InContext; } p{};
+    static_assert(sizeof(p) == 0x1C, "SetString parms");
+    p.Member = MakeStackFString(m);
+    p.S      = MakeStackFString(v);
+    g_origProcessEvent(obj, g_vrMenu.fnSetString, &p, nullptr);
+}
+
+float GfxGetFloat(UObject* obj, const wchar_t* member, float defVal = 0.0f) {
+    if (!IsLiveUObject(obj) || !g_vrMenu.fnGetFloat || !g_origProcessEvent) return defVal;
+    std::wstring m(member);
+    struct { FString Member; float ReturnValue; } p{};
+    static_assert(sizeof(p) == 0x10, "GetFloat parms");
+    p.Member      = MakeStackFString(m);
+    p.ReturnValue = defVal;
+    g_origProcessEvent(obj, g_vrMenu.fnGetFloat, &p, nullptr);
+    return p.ReturnValue;
+}
+
+void GfxSetFloat(UObject* obj, const wchar_t* member, float val) {
+    if (!IsLiveUObject(obj) || !g_vrMenu.fnSetFloat || !g_origProcessEvent) return;
+    std::wstring m(member);
+    struct { FString Member; float F; } p{};
+    static_assert(sizeof(p) == 0x10, "SetFloat parms");
+    p.Member = MakeStackFString(m);
+    p.F      = val;
+    g_origProcessEvent(obj, g_vrMenu.fnSetFloat, &p, nullptr);
+}
+
+int32_t GfxGetInt(UObject* obj, const wchar_t* member, int32_t defVal = 0) {
+    if (!IsLiveUObject(obj) || !g_vrMenu.fnGetInt || !g_origProcessEvent) return defVal;
+    std::wstring m(member);
+    struct { FString Member; int32_t ReturnValue; } p{};
+    static_assert(sizeof(p) == 0x10, "GetInt parms");
+    p.Member      = MakeStackFString(m);
+    p.ReturnValue = defVal;
+    g_origProcessEvent(obj, g_vrMenu.fnGetInt, &p, nullptr);
+    return p.ReturnValue;
+}
+
+void GfxSetInt(UObject* obj, const wchar_t* member, int32_t val) {
+    if (!IsLiveUObject(obj) || !g_vrMenu.fnSetInt || !g_origProcessEvent) return;
+    std::wstring m(member);
+    struct { FString Member; int32_t I; } p{};
+    static_assert(sizeof(p) == 0x10, "SetInt parms");
+    p.Member = MakeStackFString(m);
+    p.I      = val;
+    g_origProcessEvent(obj, g_vrMenu.fnSetInt, &p, nullptr);
+}
+
+bool GfxGetBool(UObject* obj, const wchar_t* member) {
+    if (!IsLiveUObject(obj) || !g_vrMenu.fnGetBool || !g_origProcessEvent) return false;
+    std::wstring m(member);
+    struct { FString Member; uint32_t ReturnValue; } p{};
+    static_assert(sizeof(p) == 0x10, "GetBool parms");
+    p.Member = MakeStackFString(m);
+    g_origProcessEvent(obj, g_vrMenu.fnGetBool, &p, nullptr);
+    return p.ReturnValue != 0;
+}
+
+void GfxSetBool(UObject* obj, const wchar_t* member, bool val) {
+    if (!IsLiveUObject(obj) || !g_vrMenu.fnSetBool || !g_origProcessEvent) return;
+    std::wstring m(member);
+    struct { FString Member; uint32_t B; } p{};
+    static_assert(sizeof(p) == 0x10, "SetBool parms");
+    p.Member = MakeStackFString(m);
+    p.B      = val ? 1u : 0u;
+    g_origProcessEvent(obj, g_vrMenu.fnSetBool, &p, nullptr);
+}
+
+UObject* GfxGetObject(UObject* obj, const wchar_t* member, UClass* cls = nullptr) {
+    if (!IsLiveUObject(obj) || !g_vrMenu.fnGetObject || !g_origProcessEvent) return nullptr;
+    std::wstring m(member);
+    struct { FString Member; UClass* Type; UObject* ReturnValue; } p{};
+    static_assert(sizeof(p) == 0x14, "GetObject parms");
+    p.Member = MakeStackFString(m);
+    p.Type   = cls;
+    g_origProcessEvent(obj, g_vrMenu.fnGetObject, &p, nullptr);
+    return IsLiveUObject(p.ReturnValue) ? p.ReturnValue : nullptr;
+}
+
+void GfxSetObject(UObject* obj, const wchar_t* member, UObject* val) {
+    if (!IsLiveUObject(obj) || !IsLiveUObject(val) || !g_vrMenu.fnSetObject || !g_origProcessEvent) return;
+    std::wstring m(member);
+    struct { FString Member; UObject* Val; } p{};
+    static_assert(sizeof(p) == 0x10, "SetObject parms");
+    p.Member = MakeStackFString(m);
+    p.Val    = val;
+    g_origProcessEvent(obj, g_vrMenu.fnSetObject, &p, nullptr);
+}
+
+void GfxSetElementObject(UObject* arr, int32_t idx, UObject* val) {
+    if (!IsLiveUObject(arr) || !IsLiveUObject(val) || !g_vrMenu.fnSetElementObject || !g_origProcessEvent) return;
+    struct { int32_t Index; UObject* Val; } p{idx, val};
+    static_assert(sizeof(p) == 0x08, "SetElementObject parms");
+    g_origProcessEvent(arr, g_vrMenu.fnSetElementObject, &p, nullptr);
+}
+
+bool GfxGetPosition(UObject* obj, float& x, float& y) {
+    if (!IsLiveUObject(obj) || !g_vrMenu.fnGetPosition || !g_origProcessEvent) return false;
+    struct { float X; float Y; uint32_t Ret; } p{};
+    static_assert(sizeof(p) == 0x0C, "GetPosition parms");
+    g_origProcessEvent(obj, g_vrMenu.fnGetPosition, &p, nullptr);
+    x = p.X; y = p.Y;
+    return p.Ret != 0;
+}
+
+void GfxSetPosition(UObject* obj, float x, float y) {
+    if (!IsLiveUObject(obj) || !g_vrMenu.fnSetPosition || !g_origProcessEvent) return;
+    struct { float X; float Y; } p{x, y};
+    static_assert(sizeof(p) == 0x08, "SetPosition parms");
+    g_origProcessEvent(obj, g_vrMenu.fnSetPosition, &p, nullptr);
+}
+
+void GfxSetVisible(UObject* obj, bool visible) {
+    if (!IsLiveUObject(obj) || !g_vrMenu.fnSetVisible || !g_origProcessEvent) return;
+    uint32_t v = visible ? 1u : 0u;
+    g_origProcessEvent(obj, g_vrMenu.fnSetVisible, &v, nullptr);
+}
+
+void GfxGotoAndPlay(UObject* obj, const wchar_t* frameName) {
+    if (!IsLiveUObject(obj) || !g_vrMenu.fnGotoAndPlay || !g_origProcessEvent) return;
+    std::wstring f(frameName);
+    struct { FString Frame; } p{};
+    p.Frame = MakeStackFString(f);
+    g_origProcessEvent(obj, g_vrMenu.fnGotoAndPlay, &p, nullptr);
+}
+
+UObject* GfxAttachMovie(UObject* parent, const wchar_t* symbol, const wchar_t* instName, UClass* cls) {
+    if (!IsLiveUObject(parent) || !g_vrMenu.fnAttachMovie || !g_origProcessEvent) return nullptr;
+    std::wstring s(symbol), n(instName);
+    struct { FString Symbol; FString Inst; int32_t Depth; UClass* Type; UObject* ReturnValue; } p{};
+    static_assert(sizeof(p) == 0x24, "AttachMovie parms");
+    p.Symbol = MakeStackFString(s);
+    p.Inst   = MakeStackFString(n);
+    p.Depth  = -1;
+    p.Type   = cls;
+    g_origProcessEvent(parent, g_vrMenu.fnAttachMovie, &p, nullptr);
+    return IsLiveUObject(p.ReturnValue) ? p.ReturnValue : nullptr;
+}
+
+UObject* GfxCreateObject(UObject* movie, const wchar_t* asClass) {
+    if (!IsLiveUObject(movie) || !g_vrMenu.fnCreateObject || !g_origProcessEvent) return nullptr;
+    std::wstring c(asClass);
+    struct { FString ASClass; UClass* Type; TArray<uint8_t> Args; UObject* ReturnValue; } p{};
+    static_assert(sizeof(p) == 0x20, "CreateObject parms");
+    p.ASClass = MakeStackFString(c);
+    g_origProcessEvent(movie, g_vrMenu.fnCreateObject, &p, nullptr);
+    return IsLiveUObject(p.ReturnValue) ? p.ReturnValue : nullptr;
+}
+
+UObject* GfxCreateArray(UObject* movie) {
+    if (!IsLiveUObject(movie) || !g_vrMenu.fnCreateArray || !g_origProcessEvent) return nullptr;
+    struct { UObject* ReturnValue; } p{};
+    static_assert(sizeof(p) == 0x04, "CreateArray parms");
+    g_origProcessEvent(movie, g_vrMenu.fnCreateArray, &p, nullptr);
+    return IsLiveUObject(p.ReturnValue) ? p.ReturnValue : nullptr;
+}
+
+void GfxPlaySound(UObject* menu, const char* eventName) {
+    if (!IsLiveUObject(menu) || !g_vrMenu.fnPlaySound || !g_origProcessEvent) return;
+    FName ev = FindExistingFName(eventName);
+    if (ev.Index == 0) return;
+    FName theme = FindExistingFName("default");
+    struct { FName EventName; FName SoundThemeName; } p{ev, theme};
+    static_assert(sizeof(p) == 0x10, "PlaySoundFromTheme parms");
+    g_origProcessEvent(menu, g_vrMenu.fnPlaySound, &p, nullptr);
+}
+
+void MenuSetUpButtonEvents(UObject* menu, UObject* btn, const wchar_t* label) {
+    if (!IsLiveUObject(menu) || !IsLiveUObject(btn) || !g_vrMenu.fnSetUpBtnEvents || !g_origProcessEvent) return;
+    std::wstring l(label);
+    struct { UObject* Button; FString Label; } p{};
+    static_assert(sizeof(p) == 0x10, "SetUpButtonEvents parms");
+    p.Button = btn;
+    p.Label  = MakeStackFString(l);
+    g_origProcessEvent(menu, g_vrMenu.fnSetUpBtnEvents, &p, nullptr);
+}
+
+UObject* GetMenuObjProp(UObject* menu, const char* propName) {
+    if (!IsLiveUObject(menu)) return nullptr;
+    UProperty* p = FindPropertyInClassChain(menu->Class, propName, "ObjectProperty");
+    if (!p) return nullptr;
+    UObject* val = *reinterpret_cast<UObject* const*>(reinterpret_cast<const uint8_t*>(menu) + p->Offset);
+    return IsLiveUObject(val) ? val : nullptr;
+}
+
+std::string GetMenuCurrentOpenMenu(UObject* menu) {
+    if (!IsLiveUObject(menu)) return {};
+    UProperty* p = FindPropertyInClassChain(menu->Class, "CurrentOpenMenu", "StrProperty");
+    if (!p) return {};
+    const auto* fs = reinterpret_cast<const FString*>(reinterpret_cast<const uint8_t*>(menu) + p->Offset);
+    return FStringToAnsi(*fs);
+}
+
+void MenuNavigateTo(UObject* menu, const wchar_t* frameName, UObject* lastBtn, bool useSavePrev) {
+    UObject* menuMc = GetMenuObjProp(menu, "MenuMC");
+    if (!menuMc) return;
+    std::wstring f(frameName);
+    g_vrMenu.navigatingVr = true;
+    if (useSavePrev && g_vrMenu.fnGotoAndSavePrev) {
+        struct { UObject* Obj; FString Name; UObject* LastBtn; } p{};
+        static_assert(sizeof(p) == 0x14, "GotoAndSavePrev parms");
+        p.Obj     = menuMc;
+        p.Name    = MakeStackFString(f);
+        p.LastBtn = lastBtn;
+        g_origProcessEvent(menu, g_vrMenu.fnGotoAndSavePrev, &p, nullptr);
+    } else if (g_vrMenu.fnGotoPrevious) {
+        struct { UObject* Obj; FString Name; } p{};
+        static_assert(sizeof(p) == 0x10, "GotoPrevious parms");
+        p.Obj  = menuMc;
+        p.Name = MakeStackFString(f);
+        g_origProcessEvent(menu, g_vrMenu.fnGotoPrevious, &p, nullptr);
+    } else if (g_vrMenu.fnGotoAndPlay) {
+        struct { FString Frame; } p{};
+        p.Frame = MakeStackFString(f);
+        g_origProcessEvent(menuMc, g_vrMenu.fnGotoAndPlay, &p, nullptr);
+    }
+    g_vrMenu.navigatingVr = false;
+}
+
+void MenuSetTooltip(UObject* menu, const wchar_t* text) {
+    UObject* tt = GetMenuObjProp(menu, "ToolTipMC");
+    if (tt) GfxSetString(tt, L"text", text);
+}
+
+void DeselectVrSliders(UObject* menu) {
+    if (!IsLiveUObject(menu)) return;
+    static const char* kSliders[] = {
+        "FOVSlider", "MasterAudioSlider", "SoundAudioSlider", "MusicAudioSlider", "VoiceAudioSlider",
+        "GammaSlider", "DetailSlider", "TextureSlider", "MSAASlider",
+    };
+    for (const char* prop : kSliders) {
+        if (UObject* sl = GetMenuObjProp(menu, prop)) {
+            GfxSetFloat(sl, L"focused", 0.0f);
+            if (UObject* thumb = GfxGetObject(sl, L"thumb")) {
+                if (GfxGetString(thumb, L"currentLabel") == "down") {
+                    GfxGotoAndPlay(thumb, L"up");
+                }
+            }
+        }
+    }
+}
+
+void ConfigureVrSlider(UObject* menu, const char* sliderProp, const char* tiProp, const char* tfProp,
+                       const wchar_t* label, float minVal, float maxVal, float stepVal, float curVal,
+                       const wchar_t* formattedVal) {
+    UObject* sl = GetMenuObjProp(menu, sliderProp);
+    UObject* ti = GetMenuObjProp(menu, tiProp);
+    UObject* tf = GetMenuObjProp(menu, tfProp);
+    if (tf) GfxSetString(tf, L"text", label);
+    if (sl) {
+        GfxSetFloat(sl, L"minimum", minVal);
+        GfxSetFloat(sl, L"maximum", maxVal);
+        GfxSetFloat(sl, L"snapInterval", stepVal);
+        GfxSetBool(sl, L"snapping", true);
+        GfxSetBool(sl, L"liveDragging", true);
+        GfxSetFloat(sl, L"value", curVal);
+        GfxSetFloat(sl, L"focused", 0.0f);
+    }
+    if (ti) GfxSetString(ti, L"text", formattedVal);
+}
+
+void ConfigureVrCheckbox(UObject* menu, const char* cbProp, const wchar_t* label, bool checked) {
+    UObject* cb = GetMenuObjProp(menu, cbProp);
+    if (!cb) return;
+    GfxSetVisible(cb, true);
+    GfxSetString(cb, L"label", label);
+    GfxSetBool(cb, L"selected", checked);
+}
+
+void EnsureVrOptionsEntryButton(UObject* menu) {
+    UObject* menuMc  = GetMenuObjProp(menu, "MenuMC");
+    UObject* btnGame = GetMenuObjProp(menu, "BtnGameOptionsMC");
+    UObject* btnBack = GetMenuObjProp(menu, "BtnOptionsBackMC");
+    if (!menuMc) return;
+
+    // Reset cached button if this is a different GFxMoviePlayer instance (e.g. MainMenu vs PauseMenu).
+    if (g_vrMenu.attachedBtnMenu != menu) {
+        g_vrMenu.attachedBtn     = nullptr;
+        g_vrMenu.attachedBtnMenu = menu;
+        g_vrMenu.attachAttempted = false;
+        g_vrMenu.attachedWorked  = false;
+    }
+
+    // 1. Primary path: attach a brand-new native AnimatedButton ("vroptions") directly onto MenuMC.
+    UObject* vrBtn = IsLiveUObject(g_vrMenu.attachedBtn) ? g_vrMenu.attachedBtn : GfxGetObject(menuMc, L"vroptions", g_vrMenu.clsClikWidget);
+    if (!vrBtn && !g_vrMenu.attachAttempted) {
+        g_vrMenu.attachAttempted = true;
+        vrBtn = GfxAttachMovie(menuMc, L"AnimatedButton", L"vroptions", g_vrMenu.clsClikWidget);
+        if (vrBtn) {
+            if (GfxGetString(vrBtn, L"name").empty()) {
+                GfxSetString(vrBtn, L"name", L"vroptions");
+            }
+            MenuSetUpButtonEvents(menu, vrBtn, L"VR");
+            g_vrMenu.attachedBtn    = vrBtn;
+            g_vrMenu.attachedWorked = true;
+            LOG_INFO("UE3Bridge: attached brand-new native Scaleform 'VR' button onto Options menu!");
+        } else {
+            g_vrMenu.attachedWorked = false;
+            LOG_INFO("UE3Bridge: AttachMovie('AnimatedButton') unavailable in AVM2 -> using native Options button slot for 'VR' (Unlockables moved to Input Options).");
+        }
+    }
+
+    if (vrBtn && g_vrMenu.attachedWorked) {
+        // Position neatly in the exact button column right above Back.
+        UObject* btnAudio = GetMenuObjProp(menu, "AudioOptionsBtn");
+        UObject* btnGfx   = GetMenuObjProp(menu, "BtnGraphicsOptionsMC");
+        UObject* btnLang  = GetMenuObjProp(menu, "LanguageBtn");
+        float ax = 0, ay = 0, gx = 0, gy = 0, lx = 0, ly = 0, bx = 0, by = 0;
+        if (btnAudio && btnGfx && GfxGetPosition(btnAudio, ax, ay) && GfxGetPosition(btnGfx, gx, gy)) {
+            const float dy = std::max(30.0f, std::fabs(gy - ay));
+            float lastX = ax, lastY = gy;
+            for (UObject* b : {GetMenuObjProp(menu, "BtnInputOptionsMC"), btnGame, btnLang}) {
+                if (b && GfxGetPosition(b, lx, ly) && ly > lastY) {
+                    lastX = lx;
+                    lastY = ly;
+                }
+            }
+            const float vrY = lastY + dy;
+            GfxSetPosition(vrBtn, lastX, vrY);
+            if (btnBack && GfxGetPosition(btnBack, bx, by) && by < vrY + dy * 0.85f) {
+                GfxSetPosition(btnBack, bx, vrY + dy);
+            }
+        }
+        GfxSetString(vrBtn, L"label", L"VR");
+        GfxSetFloat(vrBtn, L"alpha", 1.0f);
+        GfxSetBool(vrBtn, L"enabled", true);
+        GfxSetBool(vrBtn, L"mouseEnabled", true);
+        GfxSetBool(vrBtn, L"mouseChildren", true);
+        GfxSetBool(vrBtn, L"visible", true);
+        GfxSetVisible(vrBtn, true);
+        return;
+    }
+
+    // 2. Zero-fail native fallback: show "VR" right on the Options menu via BtnGameOptionsMC
+    //    (and keep Unlockables reachable under Input Options -> Controller Layouts, which is unused in VR).
+    if (btnGame) {
+        GfxSetString(btnGame, L"label", L"VR");
+    }
+}
+
+void HideAttachedVrButtonIfPresent(UObject* menu = nullptr) {
+    auto hideObj = [](UObject* btn) {
+        if (!IsLiveUObject(btn)) return;
+        GfxSetBool(btn, L"visible", false);
+        GfxSetVisible(btn, false);
+        GfxSetBool(btn, L"enabled", false);
+        GfxSetBool(btn, L"mouseEnabled", false);
+        GfxSetBool(btn, L"mouseChildren", false);
+        GfxSetFloat(btn, L"alpha", 0.0f);
+        GfxSetPosition(btn, -9999.0f, -9999.0f);
+    };
+    hideObj(g_vrMenu.attachedBtn);
+    if (UObject* menuMc = GetMenuObjProp(menu, "MenuMC")) {
+        UObject* liveBtn = GfxGetObject(menuMc, L"vroptions", g_vrMenu.clsClikWidget);
+        if (liveBtn && liveBtn != g_vrMenu.attachedBtn) {
+            hideObj(liveBtn);
+        }
+    }
+}
+
+void PopulateVrMainPage(UObject* menu) {
+    g_vrMenu.populating = true;
+    HideAttachedVrButtonIfPresent(menu);
+    if (UObject* title = GetMenuObjProp(menu, "MenuTitleGraphics")) {
+        GfxSetString(title, L"text", L"VR Options");
+    }
+    if (UObject* bloom = GetMenuObjProp(menu, "BloomCB")) {
+        GfxSetBool(bloom, L"visible", false);
+        GfxSetVisible(bloom, false);
+    }
+
+    // Dropdown: Move Relative To (0=Body, 1=Head, 2=Left Hand)
+    // Mutate the widget's existing CLIK DataProvider in-place (matching GFxASAMUMenu::SetupDataProvider)
+    // because AS3 CLIK DropdownMenu rejects a plain CreateArray() and keeps its old "720x576" items.
+    if (UObject* ddTf = GetMenuObjProp(menu, "Resolutions_TF")) {
+        GfxSetString(ddTf, L"text", L"Move Relative To");
+    }
+    if (UObject* dd = GetMenuObjProp(menu, "Resolutions")) {
+        const wchar_t* kModes[3] = {L"Body", L"Head", L"Left Hand"};
+        const int curMode = std::clamp(samu::config::GetLocomotionDirection(), 0, 2);
+        UObject* dp = GfxGetObject(dd, L"dataProvider");
+        if (!dp) dp = GfxCreateArray(menu);
+        if (dp) {
+            GfxSetInt(dp, L"length", 3);
+            for (int i = 0; i < 3; ++i) {
+                if (UObject* item = GfxCreateObject(menu, L"Object")) {
+                    GfxSetString(item, L"label", kModes[i]);
+                    GfxSetElementObject(dp, i, item);
+                }
+            }
+            GfxSetFloat(dd, L"menuRowCount", 3.0f);
+            GfxSetInt(dd, L"selectedIndex", curMode);
+            GfxSetObject(dd, L"dataProvider", dp);
+            GfxSetInt(dd, L"selectedIndex", curMode);
+        }
+        GfxSetString(dd, L"label", kModes[curMode]);
+    }
+
+    // Slider: Resolution Scale (70% .. 130%) with exact target pixel height readout
+    const float resPct = std::clamp(std::round(samu::config::GetResolutionScale() * 20.0f) * 5.0f, 70.0f, 130.0f);
+    const int   eyeH   = std::max(640, g_nativeEyeHeight.load(std::memory_order_relaxed));
+    const int   pxH    = std::clamp(static_cast<int>(std::lround(eyeH * resPct * 0.01f)), 640, 2880) & ~7;
+    wchar_t buf[32]{};
+    std::swprintf(buf, 32, L"%.0f%% (%dp)", resPct, pxH);
+    ConfigureVrSlider(menu, "FOVSlider", "FOVSliderTI", "FOVSliderTF",
+                      L"Resolution Scale", 70.0f, 130.0f, 5.0f, resPct, buf);
+
+    // Checkboxes
+    ConfigureVrCheckbox(menu, "VSyncCB",      L"Aim From Hand",        samu::config::IsAimFromHandEnabled());
+    ConfigureVrCheckbox(menu, "MotionBlurCB", L"Hide Center Crosshair", samu::config::IsHideGameCrosshairEnabled());
+    ConfigureVrCheckbox(menu, "FullscreenCB", L"Cam-Lock Suppressor",  samu::config::IsCameraLockSuppressorEnabled());
+    ConfigureVrCheckbox(menu, "SpeedlinesCB", L"Recenter VR View Now", false);
+
+    if (UObject* btnMore = GetMenuObjProp(menu, "BtnGraphicsMoreMC")) GfxSetString(btnMore, L"label", L"More");
+    if (UObject* btnBack = GetMenuObjProp(menu, "BtnGraphicsBackMC")) GfxSetString(btnBack, L"label", L"Back");
+    MenuSetTooltip(menu, L"Configure VR rendering, controls, and comfort settings.");
+    g_vrMenu.populating = false;
+}
+
+void PopulateVrSlidersPage(UObject* menu) {
+    g_vrMenu.populating = true;
+    if (UObject* title = GetMenuObjProp(menu, "MenuTitleAudio")) {
+        GfxSetString(title, L"text", L"VR Scale & Sharpness");
+    }
+
+    wchar_t buf[32]{};
+    const float sharpPct = std::round(samu::config::GetImageSharpness() * 20.0f) * 5.0f;
+    std::swprintf(buf, 32, L"%.0f%%", sharpPct);
+    ConfigureVrSlider(menu, "MasterAudioSlider", "MasterAudioSliderTI", "MasterAudioSliderTF",
+                      L"Image Sharpness", 0.0f, 100.0f, 5.0f, sharpPct, buf);
+
+    const float ws = std::round(samu::config::GetWorldScale() * 0.5f) * 2.0f;
+    std::swprintf(buf, 32, L"%.0f", ws);
+    ConfigureVrSlider(menu, "SoundAudioSlider", "SoundAudioSliderTI", "SoundAudioSliderTF",
+                      L"World Scale (UU/m)", 30.0f, 100.0f, 2.0f, ws, buf);
+
+    const float eyeCm = std::round(samu::config::GetEyeHeightOffsetCm() * 0.5f) * 2.0f;
+    std::swprintf(buf, 32, L"%+.0f cm", eyeCm);
+    ConfigureVrSlider(menu, "MusicAudioSlider", "MusicAudioSliderTI", "MusicAudioSliderTF",
+                      L"Eye Height Offset", -30.0f, 30.0f, 2.0f, eyeCm, buf);
+
+    const float turnSpd = std::round(samu::config::GetTurnSpeedScale() * 10.0f) * 0.1f;
+    std::swprintf(buf, 32, L"%.1fx", turnSpd);
+    ConfigureVrSlider(menu, "VoiceAudioSlider", "VoiceAudioSliderTI", "VoiceAudioSliderTF",
+                      L"Turn Speed", 0.0f, 2.5f, 0.1f, turnSpd, buf);
+
+    ConfigureVrCheckbox(menu, "SubtitlesCB", L"HUD & View Settings...", false);
+    if (UObject* btnBack = GetMenuObjProp(menu, "BtnAudioBackMC")) GfxSetString(btnBack, L"label", L"Back");
+    MenuSetTooltip(menu, L"Tune image sharpness, world scale, eye height, and smooth turning.");
+    g_vrMenu.populating = false;
+}
+
+void PopulateVrHudPage(UObject* menu) {
+    g_vrMenu.populating = true;
+    if (UObject* title = GetMenuObjProp(menu, "MenuTitleGraphics")) {
+        GfxSetString(title, L"text", L"VR HUD & View");
+    }
+
+    wchar_t buf[32]{};
+    const float liftPct = std::round(samu::config::GetHudTextLift() * 20.0f) * 5.0f;
+    std::swprintf(buf, 32, L"%.0f%%", liftPct);
+    ConfigureVrSlider(menu, "GammaSlider", "GammaSliderTI", "GammaSliderTF",
+                      L"HUD & Subtitle Lift", 0.0f, 100.0f, 5.0f, liftPct, buf);
+
+    const float retScale = std::round(samu::config::GetReticleScale() * 10.0f) * 0.1f;
+    std::swprintf(buf, 32, L"%.1fx", retScale);
+    ConfigureVrSlider(menu, "DetailSlider", "DetailSliderTI", "DetailSliderTF",
+                      L"Reticle Size", 0.5f, 2.0f, 0.1f, retScale, buf);
+
+    const float viewScale = std::round(samu::config::GetViewScale() * 50.0f) * 0.02f;
+    std::swprintf(buf, 32, L"%.2f", viewScale);
+    ConfigureVrSlider(menu, "TextureSlider", "TextureSliderTI", "TextureSliderTF",
+                      L"View Scale (FOV)", 0.70f, 1.15f, 0.02f, viewScale, buf);
+
+    const float scrDist = std::round(samu::config::GetFlatScreenDistanceM() * 10.0f) * 0.1f;
+    std::swprintf(buf, 32, L"%.1f m", scrDist);
+    ConfigureVrSlider(menu, "MSAASlider", "MSAASliderTI", "MSAASliderTF",
+                      L"Menu Screen Distance", 1.5f, 4.0f, 0.1f, scrDist, buf);
+
+    if (UObject* btnBack = GetMenuObjProp(menu, "BtnGraphicsLessMC")) GfxSetString(btnBack, L"label", L"Back");
+    MenuSetTooltip(menu, L"Adjust subtitle height, grapple reticle size, view scale, and menu distance.");
+    g_vrMenu.populating = false;
+}
+
+void FlushVrMenuChanges(UObject* menu) {
+    DeselectVrSliders(menu);
+    if (g_vrMenu.dirty) {
+        g_vrMenu.dirty = false;
+        samu::config::SaveSettings();
+    }
+    if (UObject* pc = GetMenuObjProp(menu, "PC")) {
+        ApplyPendingRenderResolution(pc);
+    }
+}
+
+UObject* ExtractEventTarget(void* parms, uint16_t parmsSize) {
+    if (!parms || parmsSize < 0x08) return nullptr;
+    UObject* evThis = *reinterpret_cast<UObject* const*>(static_cast<const uint8_t*>(parms) + 0x00);
+    if (IsLiveUObject(evThis)) {
+        if (UObject* t = GfxGetObject(evThis, L"target")) return t;
+    }
+    UObject* evTarget = *reinterpret_cast<UObject* const*>(static_cast<const uint8_t*>(parms) + 0x04);
+    return IsLiveUObject(evTarget) ? evTarget : nullptr;
+}
+
+void NavigateVrBack(UObject* menu) {
+    FlushVrMenuChanges(menu);
+    GfxPlaySound(menu, "back");
+    if (g_vrMenu.page == VrSubmenuPage::ComfortHud) {
+        SetVrMenuPage(VrSubmenuPage::Sliders);
+        MenuNavigateTo(menu, L"audio", nullptr, false);
+    } else if (g_vrMenu.page == VrSubmenuPage::Sliders) {
+        SetVrMenuPage(VrSubmenuPage::Main);
+        MenuNavigateTo(menu, L"graphics", nullptr, false);
+    } else if (g_vrMenu.page == VrSubmenuPage::Main) {
+        SetVrMenuPage(VrSubmenuPage::None);
+        MenuNavigateTo(menu, L"options", nullptr, false);
+    }
+}
+
+bool IsNativeVrMenuEvent(std::string_view fnName) {
+    return fnName == "OpenMenu" ||
+           fnName == "GotoAndSavePrev" ||
+           fnName == "GotoPrevious" ||
+           fnName == "AscendMenuHierarchy" ||
+           fnName == "OnClose" ||
+           fnName == "PlayCloseAnimation" ||
+           fnName == "OnCloseAnimationComplete" ||
+           fnName == "handleBtnPress" ||
+           fnName == "handleRollOver" ||
+           fnName == "handleValueChange" ||
+           fnName == "handleCheckbox" ||
+           fnName == "handleDropdownChange" ||
+           fnName == "handleTextfieldOut" ||
+           fnName == "FilterButtonInput";
+}
+
+// PRE-hook for GFxASAMUMenu events. Returns true if the event was completely handled and should
+// NOT be forwarded to the game's original UnrealScript handler.
+bool HandleNativeVrMenuPre(UObject* menu, std::string_view fnName, void* parms, uint16_t parmsSize) {
+    if (!IsNativeVrMenuEvent(fnName)) return false;
+    if (!IsLiveUObject(menu) || !HasSuperClassNamed(menu->Class, g_gfxMenuFnameIdx, "GFxASAMUMenu")) {
+        return false;
+    }
+    EnsureNativeMenuRigResolved();
+
+    if ((fnName == "GotoAndSavePrev" || fnName == "GotoPrevious") && parms && parmsSize >= 0x10) {
+        const auto* fs = reinterpret_cast<const FString*>(static_cast<const uint8_t*>(parms) + 0x04);
+        const std::string target = FStringToAnsi(*fs);
+        if (target != "options") {
+            HideAttachedVrButtonIfPresent(menu);
+        }
+        return false;
+    }
+
+    if (fnName == "AscendMenuHierarchy" && parms && parmsSize >= 0x0C) {
+        const auto* fs = reinterpret_cast<const FString*>(parms);
+        const std::string curPage = FStringToAnsi(*fs);
+        if (curPage == "options") {
+            HideAttachedVrButtonIfPresent(menu);
+        }
+        if (g_vrMenu.page != VrSubmenuPage::None) {
+            NavigateVrBack(menu);
+            return true;
+        }
+        return false;
+    }
+
+    if (fnName == "OpenMenu" && parms && parmsSize >= 0x0C) {
+        const auto* fs = reinterpret_cast<const FString*>(parms);
+        const std::string target = FStringToAnsi(*fs);
+        if (target != "options") {
+            HideAttachedVrButtonIfPresent(menu);
+        }
+        if (!g_vrMenu.navigatingVr && g_vrMenu.page != VrSubmenuPage::None) {
+            const bool validVrHost =
+                (g_vrMenu.page == VrSubmenuPage::Main       && target == "graphics") ||
+                (g_vrMenu.page == VrSubmenuPage::Sliders    && target == "audio") ||
+                (g_vrMenu.page == VrSubmenuPage::ComfortHud && target == "graphicsadv");
+            if (!validVrHost) {
+                FlushVrMenuChanges(menu);
+                SetVrMenuPage(VrSubmenuPage::None);
+            }
+        }
+        return false;
+    }
+
+    if (fnName == "OnClose" || fnName == "PlayCloseAnimation" || fnName == "OnCloseAnimationComplete") {
+        if (g_vrMenu.page != VrSubmenuPage::None) {
+            FlushVrMenuChanges(menu);
+            SetVrMenuPage(VrSubmenuPage::None);
+        }
+        HideAttachedVrButtonIfPresent(menu);
+        return false;
+    }
+
+    if (fnName == "handleBtnPress") {
+        UObject* btn = ExtractEventTarget(parms, parmsSize);
+        const std::string name = btn ? GfxGetString(btn, L"name") : std::string{};
+        if (g_vrMenu.page == VrSubmenuPage::None) {
+            if (name == "vroptions" || (!g_vrMenu.attachedWorked && name == "gameoptions")) {
+                HideAttachedVrButtonIfPresent(menu);
+                g_vrMenu.activeMenu = menu;
+                SetVrMenuPage(VrSubmenuPage::Main);
+                GfxPlaySound(menu, "buttonClick");
+                MenuNavigateTo(menu, L"graphics", btn, true);
+                LOG_INFO("UE3Bridge: opened native VR Options menu (%s)", name.c_str());
+                return true;
+            }
+            if (!g_vrMenu.attachedWorked && name == "controlleroptions") {
+                GfxPlaySound(menu, "buttonClick");
+                MenuNavigateTo(menu, L"game", btn, true);
+                return true;
+            }
+            // Any other Options-menu button leaves the Options panel: hide our attached VR button immediately
+            // so it never lingers on top of Audio / Video / Input / Unlockables / Language / Main Menu.
+            if (name != "options" && name != "audioback" && name != "graphicsback" &&
+                name != "inputback" && name != "gameback" && name != "languageback") {
+                HideAttachedVrButtonIfPresent(menu);
+            }
+            return false;
+        }
+
+        // Inside a VR Options page: always release slider focus first so a slider can never trap navigation.
+        DeselectVrSliders(menu);
+        if (name == "graphicsmore" && g_vrMenu.page == VrSubmenuPage::Main) {
+            FlushVrMenuChanges(menu);
+            SetVrMenuPage(VrSubmenuPage::Sliders);
+            GfxPlaySound(menu, "buttonClick");
+            MenuNavigateTo(menu, L"audio", btn, true);
+            return true;
+        }
+        if (name == "graphicsback" || name == "audioback" || name == "graphicsless") {
+            NavigateVrBack(menu);
+            return true;
+        }
+        return true;
+    }
+
+    if (fnName == "handleRollOver") {
+        UObject* obj = ExtractEventTarget(parms, parmsSize);
+        const std::string name = obj ? GfxGetString(obj, L"name") : std::string{};
+        if (g_vrMenu.page == VrSubmenuPage::None) {
+            if (name == "vroptions" || (!g_vrMenu.attachedWorked && name == "gameoptions")) {
+                GfxPlaySound(menu, "Hover");
+                MenuSetTooltip(menu, L"Configure VR resolution, sharpness, comfort, hand aim, and HUD settings.");
+                return true;
+            }
+            if (!g_vrMenu.attachedWorked && name == "controlleroptions") {
+                GfxPlaySound(menu, "Hover");
+                MenuSetTooltip(menu, L"View and toggle unlocked game modes and grapple beam colors.");
+                return true;
+            }
+            return false;
+        }
+
+        const wchar_t* tt = L"";
+        if (g_vrMenu.page == VrSubmenuPage::Main) {
+            if (name == "resolutions" || name == "resolutions_tf")
+                tt = L"Choose whether left-stick movement follows your Body, Head, or Left Hand.";
+            else if (name == "fovSlider" || name == "fovSlider_ti" || name == "fovSlider_tf")
+                tt = L"VR render resolution (100% = full native headset; overrides Video -> Resolution).";
+            else if (name == "vsync_cb")
+                tt = L"Aim the grapple beam and interactions from your right VR hand instead of your head.";
+            else if (name == "motionblur_cb")
+                tt = L"Hide the head-locked screen-center crosshair while the 3D hand reticle is active.";
+            else if (name == "fullscreen_cb")
+                tt = L"Block scripted camera shakes and pitch/roll locks during swings and landings.";
+            else if (name == "speedlines_cb")
+                tt = L"Click to recenter your seated/standing VR height, position, and menu screen.";
+            else if (name == "graphicsmore")
+                tt = L"More VR settings: image sharpness, world scale, eye height, turn speed, and HUD.";
+            else if (name == "graphicsback")
+                tt = L"Save VR settings and return to Options.";
+        } else if (g_vrMenu.page == VrSubmenuPage::Sliders) {
+            if (name.rfind("masterAudioSlider", 0) == 0)
+                tt = L"FidelityFX contrast-adaptive sharpening intensity (0% = off, 55% = balanced).";
+            else if (name.rfind("soundAudioSlider", 0) == 0)
+                tt = L"Unreal Units per physical meter (default 72; lower makes the world feel larger).";
+            else if (name.rfind("musicAudioSlider", 0) == 0)
+                tt = L"Vertical camera offset in centimeters relative to your recentered head height.";
+            else if (name.rfind("voiceAudioSlider", 0) == 0)
+                tt = L"Right thumbstick smooth-turn speed multiplier (0.0x disables stick turning).";
+            else if (name == "subtitles_cb")
+                tt = L"Open HUD & View settings: subtitle lift, reticle size, FOV trim, and menu distance.";
+            else if (name == "audioback")
+                tt = L"Save and return to VR Options.";
+        } else if (g_vrMenu.page == VrSubmenuPage::ComfortHud) {
+            if (name.rfind("gammaSlider", 0) == 0)
+                tt = L"Lift subtitles and tutorial popups higher into the comfortable VR center view.";
+            else if (name.rfind("detailSlider", 0) == 0)
+                tt = L"Scale multiplier for the 3D hand-aim grapple reticle.";
+            else if (name.rfind("textureSlider", 0) == 0)
+                tt = L"Symmetrical FOV trim (1.00 = exact 1:1 native headset FOV match).";
+            else if (name.rfind("msaaSlider", 0) == 0)
+                tt = L"Distance in meters of the floating virtual menu screen.";
+            else if (name == "graphicsless")
+                tt = L"Save and return to VR Scale & Sharpness.";
+        }
+        GfxPlaySound(menu, "Hover");
+        MenuSetTooltip(menu, tt);
+        return true;
+    }
+
+    if (g_vrMenu.page == VrSubmenuPage::None) return false;
+
+    if (fnName == "handleValueChange") {
+        if (g_vrMenu.populating) return true;
+        UObject* obj = ExtractEventTarget(parms, parmsSize);
+        if (!obj) return true;
+        const std::string name = GfxGetString(obj, L"name");
+        const float val = GfxGetFloat(obj, L"value");
+        wchar_t buf[32]{};
+        GfxPlaySound(menu, "slider");
+
+        if (g_vrMenu.page == VrSubmenuPage::Main && name == "fovSlider") {
+            const float pct = std::clamp(std::round(val / 5.0f) * 5.0f, 70.0f, 130.0f);
+            samu::config::SetResolutionScale(pct * 0.01f);
+            const int eyeH = std::max(640, g_nativeEyeHeight.load(std::memory_order_relaxed));
+            const int pxH  = std::clamp(static_cast<int>(std::lround(eyeH * pct * 0.01f)), 640, 2880) & ~7;
+            std::swprintf(buf, 32, L"%.0f%% (%dp)", pct, pxH);
+            if (UObject* ti = GetMenuObjProp(menu, "FOVSliderTI")) GfxSetString(ti, L"text", buf);
+            g_vrMenu.dirty = true;
+        } else if (g_vrMenu.page == VrSubmenuPage::Sliders) {
+            if (name == "masterAudioSlider") {
+                const float pct = std::clamp(std::round(val / 5.0f) * 5.0f, 0.0f, 100.0f);
+                samu::config::SetImageSharpness(pct * 0.01f);
+                std::swprintf(buf, 32, L"%.0f%%", pct);
+                if (UObject* ti = GetMenuObjProp(menu, "MasterAudioSliderTI")) GfxSetString(ti, L"text", buf);
+                g_vrMenu.dirty = true;
+            } else if (name == "soundAudioSlider") {
+                const float ws = std::clamp(std::round(val * 0.5f) * 2.0f, 30.0f, 100.0f);
+                samu::config::SetWorldScale(ws);
+                std::swprintf(buf, 32, L"%.0f", ws);
+                if (UObject* ti = GetMenuObjProp(menu, "SoundAudioSliderTI")) GfxSetString(ti, L"text", buf);
+                g_vrMenu.dirty = true;
+            } else if (name == "musicAudioSlider") {
+                const float cm = std::clamp(std::round(val * 0.5f) * 2.0f, -30.0f, 30.0f);
+                samu::config::SetEyeHeightOffsetCm(cm);
+                std::swprintf(buf, 32, L"%+.0f cm", cm);
+                if (UObject* ti = GetMenuObjProp(menu, "MusicAudioSliderTI")) GfxSetString(ti, L"text", buf);
+                g_vrMenu.dirty = true;
+            } else if (name == "voiceAudioSlider") {
+                const float ts = std::clamp(std::round(val * 10.0f) * 0.1f, 0.0f, 2.5f);
+                samu::config::SetTurnSpeedScale(ts);
+                std::swprintf(buf, 32, L"%.1fx", ts);
+                if (UObject* ti = GetMenuObjProp(menu, "VoiceAudioSliderTI")) GfxSetString(ti, L"text", buf);
+                g_vrMenu.dirty = true;
+            }
+        } else if (g_vrMenu.page == VrSubmenuPage::ComfortHud) {
+            if (name == "gammaSlider") {
+                const float pct = std::clamp(std::round(val / 5.0f) * 5.0f, 0.0f, 100.0f);
+                samu::config::SetHudTextLift(pct * 0.01f);
+                std::swprintf(buf, 32, L"%.0f%%", pct);
+                if (UObject* ti = GetMenuObjProp(menu, "GammaSliderTI")) GfxSetString(ti, L"text", buf);
+                g_vrMenu.dirty = true;
+            } else if (name == "detailSlider") {
+                const float rs = std::clamp(std::round(val * 10.0f) * 0.1f, 0.5f, 2.0f);
+                samu::config::SetReticleScale(rs);
+                std::swprintf(buf, 32, L"%.1fx", rs);
+                if (UObject* ti = GetMenuObjProp(menu, "DetailSliderTI")) GfxSetString(ti, L"text", buf);
+                g_vrMenu.dirty = true;
+            } else if (name == "textureSlider") {
+                const float vs = std::clamp(std::round(val * 50.0f) * 0.02f, 0.70f, 1.15f);
+                samu::config::SetViewScale(vs);
+                std::swprintf(buf, 32, L"%.2f", vs);
+                if (UObject* ti = GetMenuObjProp(menu, "TextureSliderTI")) GfxSetString(ti, L"text", buf);
+                g_vrMenu.dirty = true;
+            } else if (name == "msaaSlider") {
+                const float dm = std::clamp(std::round(val * 10.0f) * 0.1f, 1.5f, 4.0f);
+                samu::config::SetFlatScreenDistanceM(dm);
+                std::swprintf(buf, 32, L"%.1f m", dm);
+                if (UObject* ti = GetMenuObjProp(menu, "MSAASliderTI")) GfxSetString(ti, L"text", buf);
+                g_vrMenu.dirty = true;
+            }
+        }
+        return true;
+    }
+
+    if (fnName == "handleCheckbox") {
+        if (g_vrMenu.populating) return true;
+        DeselectVrSliders(menu);
+        UObject* obj = ExtractEventTarget(parms, parmsSize);
+        if (!obj) return true;
+        const std::string name = GfxGetString(obj, L"name");
+        const bool sel = GfxGetBool(obj, L"selected");
+
+        if (g_vrMenu.page == VrSubmenuPage::Main) {
+            if (name == "vsync_cb") {
+                samu::config::SetAimFromHand(sel);
+                samu::config::SaveSettings();
+                GfxPlaySound(menu, "checkbox");
+            } else if (name == "motionblur_cb") {
+                samu::config::SetHideGameCrosshair(sel);
+                samu::config::SaveSettings();
+                GfxPlaySound(menu, "checkbox");
+            } else if (name == "fullscreen_cb") {
+                samu::config::SetCameraLockSuppressor(sel);
+                samu::config::SaveSettings();
+                GfxPlaySound(menu, "checkbox");
+            } else if (name == "speedlines_cb") {
+                UE3Bridge::RecenterHmdOrigin();
+                g_recenterVirtualScreenReq.store(true, std::memory_order_relaxed);
+                g_vrMenu.populating = true;
+                GfxSetBool(obj, L"selected", false);
+                g_vrMenu.populating = false;
+                MenuSetTooltip(menu, L"VR view and menu screen recentered!");
+                GfxPlaySound(menu, "buttonClick");
+            }
+        } else if (g_vrMenu.page == VrSubmenuPage::Sliders && name == "subtitles_cb") {
+            g_vrMenu.populating = true;
+            GfxSetBool(obj, L"selected", false);
+            g_vrMenu.populating = false;
+            FlushVrMenuChanges(menu);
+            SetVrMenuPage(VrSubmenuPage::ComfortHud);
+            GfxPlaySound(menu, "buttonClick");
+            MenuNavigateTo(menu, L"graphicsadv", obj, true);
+        }
+        return true;
+    }
+
+    if (fnName == "handleDropdownChange") {
+        if (g_vrMenu.populating) return true;
+        DeselectVrSliders(menu);
+        UObject* obj = ExtractEventTarget(parms, parmsSize);
+        if (obj && g_vrMenu.page == VrSubmenuPage::Main && GfxGetString(obj, L"name") == "resolutions") {
+            const wchar_t* kModes[3] = {L"Body", L"Head", L"Left Hand"};
+            const int32_t idx = std::clamp(GfxGetInt(obj, L"selectedIndex", 1), 0, 2);
+            samu::config::SetLocomotionDirection(idx);
+            GfxSetString(obj, L"label", kModes[idx]);
+            samu::config::SaveSettings();
+            GfxPlaySound(menu, "checkbox");
+        }
+        return true;
+    }
+
+    if (fnName == "handleTextfieldOut") {
+        return true;
+    }
+
+    if (fnName == "FilterButtonInput" && parms && parmsSize >= 0x14) {
+        const auto* raw = static_cast<const uint8_t*>(parms);
+        const FName btnName = *reinterpret_cast<const FName*>(raw + 0x04);
+        const uint8_t inputEv = *(raw + 0x0C);
+        if (inputEv == 0) { // IE_Pressed
+            const std::string key = SdkDumper::NameToString(g_gnames, btnName);
+            if (key == "Escape" || key == "XboxTypeS_B" || key == "XboxTypeS_Back") {
+                NavigateVrBack(menu);
+                *reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(parms) + 0x10) = 1u;
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+// POST-hook for GFxASAMUMenu::PostWidgetInit so native Scaleform widgets exist before we configure them.
+void HandleNativeVrMenuPost(UObject* menu, std::string_view fnName) {
+    if (fnName != "PostWidgetInit") return;
+    if (!IsLiveUObject(menu) || !HasSuperClassNamed(menu->Class, g_gfxMenuFnameIdx, "GFxASAMUMenu")) return;
+    EnsureNativeMenuRigResolved();
+
+    const std::string cur = GetMenuCurrentOpenMenu(menu);
+    if (cur == "options") {
+        SetVrMenuPage(VrSubmenuPage::None);
+        EnsureVrOptionsEntryButton(menu);
+        return;
+    }
+    HideAttachedVrButtonIfPresent(menu);
+
+    if (cur == "input" && !g_vrMenu.attachedWorked && g_vrMenu.attachAttempted) {
+        if (UObject* ctrlBtn = GetMenuObjProp(menu, "BtnInputControllerMC")) {
+            GfxSetString(ctrlBtn, L"label", L"Unlockables");
+        }
+        return;
+    }
+
+    if (g_vrMenu.page == VrSubmenuPage::Main && cur == "graphics") {
+        PopulateVrMainPage(menu);
+    } else if (g_vrMenu.page == VrSubmenuPage::Sliders && cur == "audio") {
+        PopulateVrSlidersPage(menu);
+    } else if (g_vrMenu.page == VrSubmenuPage::ComfortHud && cur == "graphicsadv") {
+        PopulateVrHudPage(menu);
+    } else if (g_vrMenu.page == VrSubmenuPage::None && cur == "graphics") {
+        // In the flat-screen Video Options screen, UE3 falls back to displaying index 0 ("720x576") whenever
+        // the active VR resolution isn't in its 16:9 list. Show the real VR resolution label clearly instead.
+        if (UObject* dd = GetMenuObjProp(menu, "Resolutions")) {
+            const int rw = g_requestedResW.load(std::memory_order_relaxed);
+            const int rh = g_requestedResH.load(std::memory_order_relaxed);
+            if (rw >= 640 && rh >= 640) {
+                wchar_t vbuf[48]{};
+                std::swprintf(vbuf, 48, L"VR: %dx%d (Use VR Menu)", rw, rh);
+                GfxSetString(dd, L"label", vbuf);
+            }
+        }
+    }
+}
+
 // __fastcall detour matching __thiscall UObject::ProcessEvent(UFunction*, void*, void*)
 void __fastcall Detour_ProcessEvent(UObject* self, void* /*edx*/, UFunction* func, void* parms, void* result) {
     uint64_t callNum = ++g_totalEvents;
@@ -3188,6 +4493,13 @@ void __fastcall Detour_ProcessEvent(UObject* self, void* /*edx*/, UFunction* fun
         SuppressActiveCameraShakesOnPC(owner);
     }
 
+    // Native Scaleform "VR Options" menu pre-hook (active in both Main Menu and Pause Menu).
+    if (!inSelfTest && self && func && !fnNameView.empty()) {
+        if (HandleNativeVrMenuPre(self, fnNameView, parms, func->ParmsSize)) {
+            return;
+        }
+    }
+
     // PlayerTick PRE-hook: decide gameplay state, then latch this frame's pose + inject locomotion axes
     // before the script's PlayerInput()/PlayerMove() consume them.
     bool tickGameplay = false;
@@ -3207,6 +4519,11 @@ void __fastcall Detour_ProcessEvent(UObject* self, void* /*edx*/, UFunction* fun
     }
 
     if (!self || !func) return;
+
+    // Native Scaleform "VR Options" menu post-hook (populates VR pages right after PostWidgetInit).
+    if (!inSelfTest && !fnNameView.empty()) {
+        HandleNativeVrMenuPost(self, fnNameView);
+    }
 
     // Post-ProcessEvent Phase 3 & Phase 4 hooks:
     // 1. PlayerTick: suppress active camera shake/anim blend weights, apply 6DOF HMD pose to PlayerController/Camera,
@@ -3666,6 +4983,12 @@ void UE3Bridge::RequestRenderResolution(int width, int height, bool forceReapply
     }
 }
 
+void UE3Bridge::SetNativeEyeHeight(int height) {
+    if (height >= 640 && height <= 4096) {
+        g_nativeEyeHeight.store(height, std::memory_order_relaxed);
+    }
+}
+
 void UE3Bridge::UpdateMotionControllers(const HandUe3Pose& rightAim,
                                         const HandUe3Pose& rightGrip,
                                         const HandUe3Pose& leftAim,
@@ -3690,6 +5013,10 @@ void UE3Bridge::RecenterHmdOrigin() {
     g_recenterWorldScale = std::max(1.0f, samu::config::Get().worldScale);
     LOG_INFO("UE3Bridge: recentered HMD roomscale origin to Offset=(%.1f, %.1f, %.1f) UU, Yaw=%d URot, Scale=%.1f",
              g_recenterOffsetUU.X, g_recenterOffsetUU.Y, g_recenterOffsetUU.Z, g_recenterYawURot, g_recenterWorldScale);
+}
+
+bool UE3Bridge::ConsumeRecenterVirtualScreenRequest() {
+    return g_recenterVirtualScreenReq.exchange(false, std::memory_order_relaxed);
 }
 
 HmdUe3Pose UE3Bridge::GetHmdPose() {
@@ -3750,6 +5077,7 @@ GrappleGloveDiag UE3Bridge::GetLastGrappleDiag() {
 }
 
 bool UE3Bridge::IsHooked() { return g_hooked.load(); }
+bool UE3Bridge::IsVrMenuOpen() { return g_vrMenuOpenAtomic.load(std::memory_order_relaxed); }
 uint64_t UE3Bridge::TotalProcessEventCalls() { return g_totalEvents.load(); }
 uint64_t UE3Bridge::TotalPlayerTickCalls() { return g_playerTicks.load(); }
 uint64_t UE3Bridge::TotalCameraDecoupleUpdates() { return g_cameraDecoupleUpdates.load(); }

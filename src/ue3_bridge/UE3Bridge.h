@@ -126,9 +126,13 @@ public:
 
     // Requests a game backbuffer resolution (applied via "setres" in gameplay; forceReapply resets cached target).
     static void RequestRenderResolution(int width, int height, bool forceReapply = false);
+    // Stores the headset's native per-eye pixel height so the native VR Options slider displays exact pixel sizes.
+    static void SetNativeEyeHeight(int height);
 
     // Recenters the roomscale HMD position & yaw reference to the current HMD pose.
     static void RecenterHmdOrigin();
+    // Returns true once when the native in-game VR Options menu requested recentering the virtual screen too.
+    static bool ConsumeRecenterVirtualScreenRequest();
 
     // Phase 4: Called by ModThread each frame with the converted 6DOF controller poses & action states.
     static void UpdateMotionControllers(const HandUe3Pose& rightAim,
@@ -148,6 +152,8 @@ public:
     // True while an ASAMUPlayerController with a live Pawn is ticking on a gameplay (non-front-end) map.
     // False in menus, legal/intro screens, and during level loads -> VR display should use a flat virtual screen.
     static bool IsGameplayActive();
+    // True while the user is currently inside one of the native Options -> VR pages.
+    static bool IsVrMenuOpen();
     static uint64_t TotalProcessEventCalls();
     static uint64_t TotalPlayerTickCalls();
     static uint64_t TotalCameraDecoupleUpdates();

@@ -5,7 +5,6 @@
 
 #include "vr_core/XrMath.h"
 #include "vr_core/DX9DX11Bridge.h"
-#include "vr_core/VrSettingsMenu.h"
 
 #include <windows.h>
 #include <d3d11.h>
@@ -49,7 +48,6 @@ struct ControllerInputState {
     bool       leftGripPressed     = false;
     bool       jumpButtonPressed   = false;
     bool       menuButtonPressed   = false; // Left menu / B buttons (pause, back)
-    bool       vrMenuButtonPressed = false; // Right thumbstick click (R3) -> in-headset VR Settings Menu
     bool       leftThumbstickClickPressed = false; // Left thumbstick click (L3) -> sprint when pushing forward
     bool       active              = false;
 };
@@ -129,13 +127,6 @@ public:
     // Mod thread only (reads the quad placement written by RunFrame).
     bool RayHitFlatScreen(const XrPosef& aimPose, float& u, float& v) const;
 
-    // In-headset VR Settings Menu overlay (XrCompositionLayerQuad).
-    void SetVrMenuOpen(bool open);
-    void ToggleVrMenu() { SetVrMenuOpen(!IsVrMenuOpen()); }
-    bool IsVrMenuOpen() const { return m_vrMenuOpen.load(std::memory_order_relaxed); }
-    void RequestRecenterVrMenu() { m_vrMenuNeedsPlacement.store(true, std::memory_order_relaxed); }
-    VrMenuUpdateResult UpdateVrMenu(const TrackingState& s);
-
     static const char* SessionStateName(XrSessionState s);
 
 private:
@@ -146,7 +137,6 @@ private:
     bool CreateSession();
     bool CreateSwapchains();
     bool CreateReticleSwapchain(XrSwapchain& outSwapchain, bool lit);
-    bool CreateVrMenuSwapchain();
     bool CreateActions();
     bool CreateSpaces();
     void HandleStateChange(const XrEventDataSessionStateChanged& ev);
@@ -184,14 +174,23 @@ private:
     XrAction    m_squeezeValueAction = XR_NULL_HANDLE;
     XrAction    m_jumpButtonAction   = XR_NULL_HANDLE;
     XrAction    m_menuButtonAction   = XR_NULL_HANDLE;
-    XrAction    m_vrMenuButtonAction = XR_NULL_HANDLE;
     XrAction    m_sprintClickAction  = XR_NULL_HANDLE;
     XrPath      m_handPaths[2]       = {XR_NULL_PATH, XR_NULL_PATH};
     XrSpace     m_aimSpaces[2]       = {XR_NULL_HANDLE, XR_NULL_HANDLE};
     XrSpace     m_gripSpaces[2]      = {XR_NULL_HANDLE, XR_NULL_HANDLE};
 
+    // Optional XR_EXT_eye_gaze_interaction (Steam Frame / eye-tracked HMDs)
+    bool        m_hasEyeGazeExt      = false;
+    bool        m_eyeGazeSupported   = false;
+    XrAction    m_eyeGazeAction      = XR_NULL_HANDLE;
+    XrSpace     m_eyeGazeSpace       = XR_NULL_HANDLE;
+    XrPosef     m_eyeGazeViewPose{{0, 0, 0, 1}, {0, 0, 0}};
+    bool        m_eyeGazeValid       = false;
+
     // Stereo view configurations & D3D11 swapchains (0 = Left, 1 = Right)
     XrViewConfigurationView m_viewConfigs[2]{};
+    uint32_t                m_maxSwapchainW = 2880;
+    uint32_t                m_maxSwapchainH = 2880;
     XrSwapchain             m_swapchains[2] = {XR_NULL_HANDLE, XR_NULL_HANDLE};
     int64_t                 m_swapchainFormat = 0;
     std::vector<ID3D11Texture2D*> m_swapchainImages[2];
@@ -227,16 +226,7 @@ private:
     std::atomic<bool>     m_handReticleLit{false};
     std::atomic<float>    m_handReticleDistM{30.0f};
     float                 m_reticleDistSmooth = 30.0f;              // frame thread only
-
-    // In-headset VR Settings Menu quad layer
-    XrSwapchain                   m_vrMenuSwapchain = XR_NULL_HANDLE;
-    std::vector<ID3D11Texture2D*> m_vrMenuImages;
-    std::vector<uint8_t>          m_vrMenuPixels;
-    mutable std::mutex            m_vrMenuMutex;
-    VrSettingsMenu                m_vrMenu;
-    std::atomic<bool>             m_vrMenuOpen{false};
-    std::atomic<bool>             m_vrMenuNeedsPlacement{true};
-    XrPosef                       m_vrMenuPose{{0, 0, 0, 1}, {0.0f, 0.0f, -1.45f}};
+    float                 m_lastFlatDistM     = 2.5f;               // live menu screen distance tracking
 };
 
 } // namespace vr

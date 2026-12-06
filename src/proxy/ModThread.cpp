@@ -2,6 +2,7 @@
 #include "proxy/D3D9Proxy.h"
 #include "common/Config.h"
 #include "common/Log.h"
+#include "vr_core/D3D9ExShim.h"
 #include "vr_core/DX9DX11Bridge.h"
 #include "vr_core/OpenXRManager.h"
 #include "vr_core/XrMath.h"
@@ -9,6 +10,7 @@
 
 #include <windows.h>
 #include <d3d9.h>
+#include <MinHook.h>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -23,8 +25,53 @@ namespace {
 std::atomic<bool> g_stop{false};
 std::atomic<bool> g_forceFlatScreen{false};
 std::atomic<bool> g_recenterScreenRequested{false};
-std::atomic<bool> g_toggleVrMenuRequested{false};
 HANDLE g_thread = nullptr;
+
+// Super-monitor VR menu cursor mapping: when the game window is taller than the physical desktop
+// (e.g. 2064x2208 on a 1440p monitor), SetCursorPos is clamped safely inside workArea ∩ gameClient
+// so clicks never hit the Windows Taskbar, while ScreenToClient + Detour_GameWndProc report exact
+// unclamped (u * clientW, v * clientH) coordinates to UE3 / Scaleform.
+using PFN_ScreenToClient = BOOL(WINAPI*)(HWND, LPPOINT);
+PFN_ScreenToClient g_origScreenToClient = nullptr;
+std::atomic<bool>  g_screenToClientHooked{false};
+std::atomic<bool>  g_laserHookActive{false};
+std::atomic<HWND>  g_laserHookHwnd{nullptr};
+std::atomic<LONG>  g_laserClientX{0};
+std::atomic<LONG>  g_laserClientY{0};
+std::atomic<LONG>  g_laserScreenX{0};
+std::atomic<LONG>  g_laserScreenY{0};
+
+BOOL WINAPI Detour_ScreenToClient(HWND hWnd, LPPOINT lpPoint) {
+    POINT origPt{};
+    if (lpPoint) origPt = *lpPoint;
+    BOOL ok = g_origScreenToClient ? g_origScreenToClient(hWnd, lpPoint) : FALSE;
+    if (ok && lpPoint &&
+        g_laserHookActive.load(std::memory_order_acquire) &&
+        hWnd == g_laserHookHwnd.load(std::memory_order_relaxed)) {
+        const LONG sx = g_laserScreenX.load(std::memory_order_relaxed);
+        const LONG sy = g_laserScreenY.load(std::memory_order_relaxed);
+        if (std::abs(origPt.x - sx) <= 4 && std::abs(origPt.y - sy) <= 4) {
+            lpPoint->x = g_laserClientX.load(std::memory_order_relaxed);
+            lpPoint->y = g_laserClientY.load(std::memory_order_relaxed);
+        }
+    }
+    return ok;
+}
+
+void EnsureScreenToClientHooked() {
+    if (g_screenToClientHooked.load(std::memory_order_relaxed)) return;
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if (!user32) return;
+    void* target = reinterpret_cast<void*>(GetProcAddress(user32, "ScreenToClient"));
+    if (!target) return;
+    MH_Initialize();
+    if (MH_CreateHook(target, reinterpret_cast<LPVOID>(&Detour_ScreenToClient),
+                      reinterpret_cast<LPVOID*>(&g_origScreenToClient)) == MH_OK &&
+        MH_EnableHook(target) == MH_OK) {
+        g_screenToClientHooked.store(true, std::memory_order_release);
+        LOG_INFO("ModThread: hooked user32!ScreenToClient for full-canvas VR menu pointing.");
+    }
+}
 
 void VerifyD3D9StereoBridgeIfNullRhi() {
     static bool s_checked = false;
@@ -107,7 +154,6 @@ void PollComfortHotkeys() {
     static bool s_prevRecenterKey = false;
     static bool s_prevDisplayKey  = false;
     static bool s_prevStereoKey   = false;
-    static bool s_prevVrMenuKey   = false;
 
     bool curToggle = (GetAsyncKeyState(cfg.toggleSuppressorVKey) & 0x8000) != 0;
     if (curToggle && !s_prevToggleKey) {
@@ -136,12 +182,6 @@ void PollComfortHotkeys() {
         samu::config::SetStereoMode(samu::config::GetStereoMode() == 1 ? 0 : 1);
     }
     s_prevStereoKey = curStereo;
-
-    bool curVrMenu = (GetAsyncKeyState(cfg.openVrMenuVKey) & 0x8000) != 0;
-    if (curVrMenu && !s_prevVrMenuKey) {
-        g_toggleVrMenuRequested.store(true, std::memory_order_relaxed);
-    }
-    s_prevVrMenuKey = curVrMenu;
 }
 
 bool IsExtendedKey(WORD vk) {
@@ -186,13 +226,63 @@ bool IsGameWindowForeground(HWND game) {
     return fg && GetAncestor(fg, GA_ROOT) == GetAncestor(game, GA_ROOT);
 }
 
+// Brings the game window to the foreground automatically once after startup so the user doesn't have to
+// take off their headset and click the desktop window when launching from SAMU-VR-Launcher or Steam.
+void TryAutoFocusGameWindow(HWND game) {
+    static bool s_focusedOnce = false;
+    static bool s_started     = false;
+    static auto s_firstSeen   = std::chrono::steady_clock::now();
+    static auto s_lastAttempt = std::chrono::steady_clock::now() - std::chrono::seconds(5);
+    if (s_focusedOnce || !game || !IsWindow(game) || !IsWindowVisible(game)) return;
+
+    if (IsGameWindowForeground(game)) {
+        s_focusedOnce = true;
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (!s_started) {
+        s_started   = true;
+        s_firstSeen = now;
+    }
+    if (now - s_firstSeen > std::chrono::seconds(15)) {
+        s_focusedOnce = true; // Stop trying after initial launch window so manual Alt-Tab is respected
+        return;
+    }
+    if (now - s_lastAttempt < std::chrono::milliseconds(400)) return;
+    s_lastAttempt = now;
+
+    if (IsIconic(game)) ShowWindow(game, SW_RESTORE);
+    HWND fg = GetForegroundWindow();
+    const DWORD fgTid   = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+    const DWORD gameTid = GetWindowThreadProcessId(game, nullptr);
+    const DWORD curTid  = GetCurrentThreadId();
+    bool attFg = false, attGame = false;
+    if (fgTid && fgTid != curTid)     attFg   = AttachThreadInput(curTid, fgTid, TRUE) != 0;
+    if (gameTid && gameTid != curTid) attGame = AttachThreadInput(curTid, gameTid, TRUE) != 0;
+
+    AllowSetForegroundWindow(ASFW_ANY);
+    BringWindowToTop(game);
+    SetForegroundWindow(game);
+    SetActiveWindow(game);
+
+    if (attGame) AttachThreadInput(curTid, gameTid, FALSE);
+    if (attFg)   AttachThreadInput(curTid, fgTid, FALSE);
+
+    if (IsGameWindowForeground(game)) {
+        s_focusedOnce = true;
+        LOG_INFO("[MenuPointer] auto-focused game window %p on startup.", static_cast<void*>(game));
+    }
+}
+
 // VR controls for the game's own menus (main menu, settings, pause), which only understand mouse/keyboard:
 //  - Flat-screen mode: right-controller laser -> mouse cursor on the virtual screen (sent BOTH as relative
 //    mouse motion, for games that read raw/DirectInput deltas, and as an absolute cursor position), either
 //    trigger -> left click, A/X -> Enter, left stick -> arrow keys.
 //  - Any mode: Menu / B -> Escape (pause menu in gameplay, back in menus).
 // Input is only sent while the game window is in the foreground.
-void UpdateMenuPointer(const vr::OpenXRManager& xr, const vr::TrackingState& s, bool immersive, bool vrMenuOpen) {
+static std::atomic<bool> g_menuMouseDown{false};
+
+void UpdateMenuPointer(const vr::OpenXRManager& xr, const vr::TrackingState& s, bool immersive) {
     static bool  s_prevClick = false, s_prevEnter = false, s_prevEsc = false, s_mouseDown = false;
     static bool  s_haveLast = false;
     static float s_lastU = 0.0f, s_lastV = 0.0f, s_remX = 0.0f, s_remY = 0.0f;
@@ -201,24 +291,12 @@ void UpdateMenuPointer(const vr::OpenXRManager& xr, const vr::TrackingState& s, 
     static auto  s_lastLog   = std::chrono::steady_clock::now();
 
     const HWND game = vr::DX9DX11Bridge::GameWindow();
+    TryAutoFocusGameWindow(game);
     const bool fg = IsGameWindowForeground(game);
     const bool click = s.input.active && (s.input.rightTriggerPressed || s.input.leftTriggerPressed);
     const bool enter = s.input.active && s.input.jumpButtonPressed;
     const bool esc   = s.input.active && s.input.menuButtonPressed;
     const auto now   = std::chrono::steady_clock::now();
-
-    if (vrMenuOpen) {
-        if (s_mouseDown) {
-            SendMouseButton(false);
-            s_mouseDown = false;
-        }
-        s_haveLast = false;
-        s_prevArrow = 0;
-        s_prevClick = click;
-        s_prevEnter = enter;
-        s_prevEsc   = esc;
-        return;
-    }
 
     if (fg && esc && !s_prevEsc) {
         LOG_INFO("[MenuPointer] Menu/B -> Escape");
@@ -236,14 +314,53 @@ void UpdateMenuPointer(const vr::OpenXRManager& xr, const vr::TrackingState& s, 
     }
 
     if (fg && !immersive) {
+        EnsureScreenToClientHooked();
         float u = 0.0f, v = 0.0f;
         const bool tracked = s.rightAim.orientationValid && s.rightAim.positionValid;
         const bool hit = tracked && xr.RayHitFlatScreen(s.rightAim.pose, u, v);
         RECT rc{};
         GetClientRect(game, &rc);
         if (hit && rc.right > 0 && rc.bottom > 0) {
+            // Map VR laser (u, v) to UE3's true render/Scaleform viewport size (which may be 2160x2160+ even
+            // when the desktop monitor clips the physical window to 1363px tall).
+            const auto& bridge = vr::GetDX9DX11Bridge();
+            const LONG ueW = (bridge.LastBackBufferWidth()  >= 64) ? static_cast<LONG>(bridge.LastBackBufferWidth())  : rc.right;
+            const LONG ueH = (bridge.LastBackBufferHeight() >= 64) ? static_cast<LONG>(bridge.LastBackBufferHeight()) : rc.bottom;
+            const LONG exactClientX = std::clamp(static_cast<LONG>(u * ueW), 0L, std::max(0L, ueW - 1));
+            const LONG exactClientY = std::clamp(static_cast<LONG>(v * ueH), 0L, std::max(0L, ueH - 1));
+            POINT screenPt{std::clamp(static_cast<LONG>(u * rc.right), 0L, std::max(0L, rc.right - 1)),
+                           std::clamp(static_cast<LONG>(v * rc.bottom), 0L, std::max(0L, rc.bottom - 1))};
+            ClientToScreen(game, &screenPt);
+
+            // Clamp the OS cursor strictly inside workArea ∩ gameClientScreen so a super-monitor VR window
+            // (e.g. 2064x2208 on a 1440p monitor) never moves the OS cursor onto the Windows Taskbar.
+            RECT clientScreen{0, 0, rc.right, rc.bottom};
+            POINT tl{0, 0}, br{rc.right, rc.bottom};
+            ClientToScreen(game, &tl);
+            ClientToScreen(game, &br);
+            clientScreen = RECT{tl.x, tl.y, br.x, br.y};
+            RECT wa{};
+            if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0)) {
+                RECT safe{};
+                if (IntersectRect(&safe, &clientScreen, &wa)) {
+                    const LONG minX = safe.left + 4;
+                    const LONG maxX = std::max(minX, safe.right - 5);
+                    const LONG minY = safe.top + 4;
+                    const LONG maxY = std::max(minY, safe.bottom - 5);
+                    screenPt.x = std::clamp(screenPt.x, minX, maxX);
+                    screenPt.y = std::clamp(screenPt.y, minY, maxY);
+                }
+            }
+
+            g_laserHookHwnd.store(game, std::memory_order_relaxed);
+            g_laserClientX.store(exactClientX, std::memory_order_relaxed);
+            g_laserClientY.store(exactClientY, std::memory_order_relaxed);
+            g_laserScreenX.store(screenPt.x, std::memory_order_relaxed);
+            g_laserScreenY.store(screenPt.y, std::memory_order_relaxed);
+            g_laserHookActive.store(true, std::memory_order_release);
+            vr::DX9DX11Bridge::SetVrLaserClientPos(true, static_cast<int>(exactClientX), static_cast<int>(exactClientY));
+
             if (s_haveLast) {
-                // Relative motion (DirectInput / raw-input cursors follow this like a mouse).
                 s_remX += (u - s_lastU) * rc.right;
                 s_remY += (v - s_lastV) * rc.bottom;
                 const int dx = static_cast<int>(s_remX);
@@ -252,16 +369,28 @@ void UpdateMenuPointer(const vr::OpenXRManager& xr, const vr::TrackingState& s, 
                     s_remX -= dx;
                     s_remY -= dy;
                     SendMouseMoveRelative(dx, dy);
-                    // Absolute position (cursors that follow the Windows pointer land exactly under the laser).
-                    POINT pt{static_cast<LONG>(u * rc.right), static_cast<LONG>(v * rc.bottom)};
-                    ClientToScreen(game, &pt);
-                    SetCursorPos(pt.x, pt.y);
+                    SetCursorPos(screenPt.x, screenPt.y);
                 }
+            } else {
+                SetCursorPos(screenPt.x, screenPt.y);
             }
             s_lastU = u;
             s_lastV = v;
             s_haveLast = true;
         } else {
+            // If the user dragged a slider and their laser drifted off the virtual screen while still holding
+            // the trigger, release MOUSE_UP using the last clamped client position BEFORE dropping the laser hook
+            // so Scaleform never loses WM_LBUTTONUP and gets stuck dragging the slider thumb.
+            if (s_mouseDown && !click) {
+                LOG_INFO("[MenuPointer] trigger -> mouse UP off-screen (releasing slider cleanly)");
+                SendMouseButton(false);
+                s_mouseDown = false;
+                g_menuMouseDown.store(false, std::memory_order_relaxed);
+            }
+            if (!s_mouseDown) {
+                g_laserHookActive.store(false, std::memory_order_release);
+                vr::DX9DX11Bridge::SetVrLaserClientPos(false, 0, 0);
+            }
             s_haveLast = false;
             s_remX = s_remY = 0.0f;
         }
@@ -270,6 +399,7 @@ void UpdateMenuPointer(const vr::OpenXRManager& xr, const vr::TrackingState& s, 
             LOG_INFO("[MenuPointer] trigger -> mouse %s at u=%.3f v=%.3f (hit=%d)", click ? "DOWN" : "UP", u, v, hit ? 1 : 0);
             SendMouseButton(click);
             s_mouseDown = click;
+            g_menuMouseDown.store(click, std::memory_order_relaxed);
         }
         if (enter && !s_prevEnter) {
             LOG_INFO("[MenuPointer] A/X -> Enter");
@@ -306,9 +436,12 @@ void UpdateMenuPointer(const vr::OpenXRManager& xr, const vr::TrackingState& s, 
                      (ci.flags & CURSOR_SHOWING) ? 1 : 0, clip.left, clip.top, clip.right, clip.bottom);
         }
     } else {
+        g_laserHookActive.store(false, std::memory_order_release);
+        vr::DX9DX11Bridge::SetVrLaserClientPos(false, 0, 0);
         if (s_mouseDown) {
             SendMouseButton(false);
             s_mouseDown = false;
+            g_menuMouseDown.store(false, std::memory_order_relaxed);
         }
         s_haveLast = false;
         s_prevArrow = 0;
@@ -344,55 +477,89 @@ float ComputeGameFovDeg(const vr::TrackingState& s) {
     return std::clamp(2.0f * std::atan(t) * 57.2957795f, 60.0f, 150.0f);
 }
 
-// Game backbuffer resolution to request via "setres": square-ish at the headset's per-eye aspect.
-// RenderHeight: 0 = leave the game's resolution, -1 = auto (eye height, limited to fit desktop work area), >0 = height.
-// Also monitors live capture size in gameplay and re-requests setres if the game drifts to widescreen (e.g. menu options).
+// Game backbuffer resolution to request via "setres": full native HMD per-eye resolution * ResolutionScale,
+// unclamped to desktop monitor height (WM_GETMINMAXINFO subclass lets UE3 create the exact client size).
+// RenderHeight: 0 = leave game's resolution, -1 = auto (eye height * ResolutionScale), >0 = explicit height.
 void RequestGameResolution(const vr::TrackingState& s) {
-    static bool s_requested = false;
-    static int  s_targetW = 0, s_targetH = 0;
-    static bool s_wasGameplay = false;
-    static int  s_reapplyCount = 0;
-    static auto s_lastReapply = std::chrono::steady_clock::now();
+    static bool  s_requested = false;
+    static int   s_targetW = 0, s_targetH = 0;
+    static float s_appliedScale = -1.0f;
+    static float s_pendingScale = -1.0f;
+    static auto  s_scaleChangeTime = std::chrono::steady_clock::now();
+    static bool  s_wasGameplay = false;
+    static int   s_reapplyCount = 0;
+    static auto  s_lastReapply = std::chrono::steady_clock::now();
+    static auto  s_stableSince = std::chrono::steady_clock::now();
+    static bool  s_wasStable   = false;
     if (!s.viewsValid || s.views[0].width == 0 || s.views[0].height == 0) return;
 
     const int cfgH = samu::config::Get().renderHeight;
+    // Keep 100% baseline anchored at 2160p (physical panel height on Steam Frame / Quest 3) even when the
+    // OpenXR swapchain uses 2560p lens-distortion headroom, so 100% = 2160p and 120% = 2592p maps 1:1.
+    const uint32_t baseEyeH = std::min<uint32_t>(s.views[0].height, 2160u);
+    ue3::UE3Bridge::SetNativeEyeHeight(static_cast<int>(baseEyeH));
     if (cfgH == 0) { s_requested = true; return; }
 
+    const float curScale = std::clamp(samu::config::GetResolutionScale(), 0.70f, 1.50f);
+    const auto now = std::chrono::steady_clock::now();
+
+    auto computeTarget = [&](int& outW, int& outH) {
+        int h = (cfgH > 0)
+                    ? cfgH
+                    : static_cast<int>(std::lround(static_cast<float>(baseEyeH) * curScale));
+        h = std::clamp(h, 640, 2880) & ~7;
+        int w = static_cast<int>(std::lround(static_cast<float>(h) * s.views[0].width / s.views[0].height));
+        w = std::clamp(w, 640, 2880) & ~7;
+        outW = w;
+        outH = h;
+    };
+
     if (!s_requested) {
-        int h = cfgH;
-        if (h < 0) {
-            h = static_cast<int>(s.views[0].height);
-            RECT wa{};
-            int maxClientH = 0;
-            if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0)) {
-                maxClientH = static_cast<int>(wa.bottom - wa.top);
-            } else {
-                const int desktopH = GetSystemMetrics(SM_CYSCREEN);
-                if (desktopH > 0) maxClientH = desktopH;
-            }
-            if (maxClientH > 0) h = std::min(h, std::max(480, maxClientH));
-        }
-        h = std::max(480, h) & ~7;
-        int w = static_cast<int>(static_cast<float>(h) * s.views[0].width / s.views[0].height) & ~7;
-        s_targetW = w;
-        s_targetH = h;
-        s_requested = true;
-        s_lastReapply = std::chrono::steady_clock::now();
-        LOG_INFO("Display: requesting game render resolution %dx%d (per-eye aspect %ux%u)", w, h,
-                 s.views[0].width, s.views[0].height);
-        ue3::UE3Bridge::RequestRenderResolution(w, h);
+        computeTarget(s_targetW, s_targetH);
+        s_appliedScale = curScale;
+        s_pendingScale = curScale;
+        s_requested    = true;
+        s_lastReapply  = now;
+        s_wasStable    = false;
+        LOG_INFO("Display: requesting full-native game render resolution %dx%d (eye=%ux%u, ResolutionScale=%.2f)",
+                 s_targetW, s_targetH, s.views[0].width, s.views[0].height, curScale);
+        vr::DX9DX11Bridge::SetLockedClientResolution(s_targetW, s_targetH);
+        ue3::UE3Bridge::RequestRenderResolution(s_targetW, s_targetH, true);
+        return;
+    }
+
+    // Live ResolutionScale change from native VR Options: wait until the user finishes with the VR menu
+    // and releases the trigger before firing setres, so Device::Reset / SetWindowPos can NEVER freeze a slider drag.
+    if (std::fabs(curScale - s_pendingScale) > 0.005f) {
+        s_pendingScale    = curScale;
+        s_scaleChangeTime = now;
+    }
+    if (std::fabs(s_pendingScale - s_appliedScale) > 0.005f &&
+        !g_menuMouseDown.load(std::memory_order_relaxed) &&
+        !ue3::UE3Bridge::IsVrMenuOpen() &&
+        (now - s_scaleChangeTime) >= std::chrono::milliseconds(350)) {
+        computeTarget(s_targetW, s_targetH);
+        s_appliedScale = s_pendingScale;
+        s_reapplyCount = 0;
+        s_lastReapply  = now;
+        s_wasStable    = false;
+        LOG_INFO("Display: ResolutionScale changed -> %.0f%%; requesting %dx%d",
+                 s_appliedScale * 100.0f, s_targetW, s_targetH);
+        vr::DX9DX11Bridge::SetLockedClientResolution(s_targetW, s_targetH);
+        ue3::UE3Bridge::RequestRenderResolution(s_targetW, s_targetH, true);
         return;
     }
 
     const bool inGameplay = ue3::UE3Bridge::IsGameplayActive();
     if (inGameplay && !s_wasGameplay) {
-        // Give the initial gameplay entry 2 seconds for setres to apply cleanly before checking drift.
         s_reapplyCount = 0;
-        s_lastReapply  = std::chrono::steady_clock::now();
+        // Heal within ~0.35s after closing Pause/Video Options if UE3's Video menu cropped capture to 1363x1363.
+        s_lastReapply  = now - std::chrono::milliseconds(3650);
+        s_wasStable    = false;
     }
     s_wasGameplay = inGameplay;
 
-    if (inGameplay && s_targetW > 0 && s_targetH > 0 && s_reapplyCount < 5) {
+    if (inGameplay && s_targetW > 0 && s_targetH > 0 && s_reapplyCount < 3) {
         const HWND gameWnd = vr::DX9DX11Bridge::GameWindow();
         if (gameWnd && GetForegroundWindow() != gameWnd) return;
 
@@ -400,16 +567,22 @@ void RequestGameResolution(const vr::TrackingState& s) {
         const int capW = static_cast<int>(bridge.LastBackBufferWidth());
         const int capH = static_cast<int>(bridge.LastBackBufferHeight());
         if (capW > 0 && capH > 0 && (std::abs(capW - s_targetW) > 64 || std::abs(capH - s_targetH) > 64)) {
-            const auto now = std::chrono::steady_clock::now();
-            if (now - s_lastReapply >= std::chrono::seconds(2)) {
+            s_wasStable = false;
+            if (now - s_lastReapply >= std::chrono::seconds(4)) {
                 s_lastReapply = now;
                 ++s_reapplyCount;
-                LOG_INFO("Display: capture size drifted to %dx%d during gameplay; re-requesting %dx%d (%d/5)",
+                LOG_INFO("Display: capture size drifted to %dx%d during gameplay; re-requesting %dx%d (%d/3)",
                          capW, capH, s_targetW, s_targetH, s_reapplyCount);
+                vr::DX9DX11Bridge::SetLockedClientResolution(s_targetW, s_targetH);
                 ue3::UE3Bridge::RequestRenderResolution(s_targetW, s_targetH, true);
             }
         } else if (capW > 0 && capH > 0) {
-            s_reapplyCount = 0;
+            if (!s_wasStable) {
+                s_wasStable   = true;
+                s_stableSince = now;
+            } else if (now - s_stableSince >= std::chrono::seconds(6)) {
+                s_reapplyCount = 0;
+            }
         }
     }
 }
@@ -634,11 +807,13 @@ DWORD WINAPI ModThreadMain(LPVOID) {
 
         if (!xr.PollEvents()) {
             LOG_WARN("OpenXR session lost/exiting; tearing down and retrying.");
+            vr::DX9DX11Bridge::NotifyOpenXRPosePublished(0, false);
             xr.Shutdown();
             continue;
         }
 
         if (!xr.IsSessionRunning()) {
+            vr::DX9DX11Bridge::NotifyOpenXRPosePublished(0, false);
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
             continue;
         }
@@ -646,43 +821,26 @@ DWORD WINAPI ModThreadMain(LPVOID) {
         xr.RunFrame();
         vr::TrackingState s = xr.GetTrackingState();
 
-        // Toggle / drive the in-headset VR Settings Menu (R3 thumbstick click or F10).
-        {
-            static bool s_prevVrMenuBtn = false;
-            const bool curVrMenuBtn = s.input.active && s.input.vrMenuButtonPressed;
-            const bool kbToggle = g_toggleVrMenuRequested.exchange(false, std::memory_order_relaxed);
-            if ((curVrMenuBtn && !s_prevVrMenuBtn) || kbToggle) {
-                xr.ToggleVrMenu();
-            }
-            s_prevVrMenuBtn = curVrMenuBtn;
-            if (xr.IsVrMenuOpen()) {
-                const auto menuRes = xr.UpdateVrMenu(s);
-                if (menuRes.recenterRequested) {
-                    ue3::UE3Bridge::RecenterHmdOrigin();
-                }
-            }
-        }
-
-        const bool vrMenuOpen = xr.IsVrMenuOpen();
-        SyncHmdPoseToUE3Bridge(s, vrMenuOpen);
+        SyncHmdPoseToUE3Bridge(s, false);
         RequestGameResolution(s);
         const bool immersiveNow = ShouldUseImmersiveDisplay();
+        vr::DX9DX11Bridge::NotifyOpenXRPosePublished(
+            s.sampleId,
+            immersiveNow && xr.SessionState() == XR_SESSION_STATE_FOCUSED && s.hmd.orientationValid);
         xr.SetDisplayMode(immersiveNow, ComputeGameFovDeg(s));
-        UpdateMenuPointer(xr, s, immersiveNow, vrMenuOpen);
-        if (!vrMenuOpen) {
-            UpdateCalibrationGestures(s);
-        }
+        UpdateMenuPointer(xr, s, immersiveNow);
+        UpdateCalibrationGestures(s);
         {
             float tanH = 0.0f, tanV = 0.0f;
             if (ue3::UE3Bridge::GetMeasuredProjection(tanH, tanV)) xr.SetMeasuredProjection(tanH, tanV);
             float reticleDistM = 30.0f;
             bool  reticleLit   = false;
             const bool reticleOn = ue3::UE3Bridge::GetHandAimReticle(reticleDistM, reticleLit);
-            xr.SetHandReticle(immersiveNow && reticleOn && !vrMenuOpen, reticleDistM, reticleLit);
+            xr.SetHandReticle(immersiveNow && reticleOn, reticleDistM, reticleLit);
         }
-        if (g_recenterScreenRequested.exchange(false, std::memory_order_relaxed)) {
+        if (g_recenterScreenRequested.exchange(false, std::memory_order_relaxed) ||
+            ue3::UE3Bridge::ConsumeRecenterVirtualScreenRequest()) {
             xr.RequestRecenterVirtualScreen();
-            xr.RequestRecenterVrMenu();
         }
         ++framesSinceLog;
 
@@ -721,10 +879,18 @@ DWORD WINAPI ModThreadMain(LPVOID) {
                              v.projMatrix.m[0][0], v.projMatrix.m[1][1], v.projMatrix.m[2][0], v.projMatrix.m[2][1],
                              bridge.GetEyeSharedHandle(eye));
                 }
-                LOG_INFO("  Stereo     IPD=%.1f mm | WDDM SharedTexReady=%s ZeroCopy=%s | CamLockSuppressor=%s",
+                const auto shim = vr::d3d9ex::GetStats();
+                LOG_INFO("  Stereo     IPD=%.1f mm | WDDM SharedTexReady=%s ZeroCopy=%s | D3D9ExShim(tex=%llu cube=%llu vol=%llu vb=%llu ib=%llu uploads=%llu fail=%llu) | CamLockSuppressor=%s",
                          s.ipdMeters * 1000.0f,
                          bridge.IsD3D11Ready() ? "YES" : "NO",
                          bridge.IsZeroCopyWddmShared() ? "YES" : "FALLBACK_SYSMEM",
+                         static_cast<unsigned long long>(shim.managedTexturesCreated),
+                         static_cast<unsigned long long>(shim.managedCubeTexturesCreated),
+                         static_cast<unsigned long long>(shim.managedVolumeTexturesCreated),
+                         static_cast<unsigned long long>(shim.managedVertexBuffersCreated),
+                         static_cast<unsigned long long>(shim.managedIndexBuffersCreated),
+                         static_cast<unsigned long long>(shim.textureUploads),
+                         static_cast<unsigned long long>(shim.textureUploadFailures),
                          samu::config::IsCameraLockSuppressorEnabled() ? "ON" : "OFF");
             }
 
@@ -756,7 +922,7 @@ DWORD WINAPI ModThreadMain(LPVOID) {
             bool  dbgRetLit   = false;
             const bool dbgRetVis = ue3::UE3Bridge::GetHandAimReticle(dbgRetDistM, dbgRetLit);
             LOG_INFO("  Locomotion inj(fwd=%+.2f strafe=%+.2f turn=%+.2f) -> script aForward=%+.1f aStrafe=%+.1f | "
-                     "Stereo=%s pairing=%s AFRframes=%llu poseMatched=%llu | UpdateCamera=%llu ViewPoint=%llu | FpsCap=%.0f | BB=%.3f(H/W) GameFOV=%.1f ViewScale=%.3f | Reticle=%d(%.1fm,%s) VrMenu=%d",
+                     "Stereo=%s pairing=%s AFRframes=%llu poseMatched=%llu | UpdateCamera=%llu ViewPoint=%llu | FpsCap=%.0f | BB=%.3f(H/W) GameFOV=%.1f ViewScale=%.3f ResScale=%.2f | Reticle=%d(%.1fm,%s)",
                      idiag.injForward, idiag.injStrafe, idiag.injTurn, idiag.postForward, idiag.postStrafe,
                      samu::config::GetStereoMode() == 1 ? "AFR" : "MONO",
                      ue3::UE3Bridge::IsRenderPairingExact() ? "EXACT" : "APPROX",
@@ -766,7 +932,8 @@ DWORD WINAPI ModThreadMain(LPVOID) {
                      static_cast<unsigned long long>(ue3::UE3Bridge::TotalViewPointOverrides()),
                      ue3::UE3Bridge::AppliedFrameRateCap(),
                      bridge.LastBackBufferAspectHOverW(), ComputeGameFovDeg(s), samu::config::GetViewScale(),
-                     (immersiveNow && dbgRetVis && !vrMenuOpen) ? 1 : 0, dbgRetDistM, dbgRetLit ? "LIT" : "idle", vrMenuOpen ? 1 : 0);
+                     samu::config::GetResolutionScale(),
+                     (immersiveNow && dbgRetVis) ? 1 : 0, dbgRetDistM, dbgRetLit ? "LIT" : "idle");
             lastPoseLog = now;
             framesSinceLog = 0;
         }

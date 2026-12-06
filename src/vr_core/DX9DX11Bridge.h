@@ -10,6 +10,7 @@
 #include <d3d9.h>
 #include <d3d11.h>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <mutex>
 
@@ -31,9 +32,14 @@ public:
         int      eye      = -1;    // -1 mono, 0 left, 1 right
         bool     tagged   = false;
     };
+    static constexpr int kBridgeSlots = 3;
+
     SlotInfo GetSlotInfo(int slot) const {
         std::lock_guard lock(m_mutex);
-        return (slot >= 0 && slot < 2) ? m_slotInfo[slot] : SlotInfo{};
+        if (slot == 0 && m_usingZeroCopyHandles && m_monoReadySlot >= 0 && m_monoReadySlot < kBridgeSlots) {
+            return m_slotInfo[m_monoReadySlot];
+        }
+        return (slot >= 0 && slot < kBridgeSlots) ? m_slotInfo[slot] : SlotInfo{};
     }
     DX9DX11Bridge() = default;
     ~DX9DX11Bridge();
@@ -43,6 +49,9 @@ public:
     // Hooks IDirect3D9::CreateDevice on a newly created IDirect3D9 instance so we
     // automatically intercept IDirect3DDevice9::EndScene, Present, and Reset.
     static void OnDirect3DCreate9(IDirect3D9* d3d9);
+
+    // Records the DXGI adapter LUID selected by OpenXR so D3D9Ex CreateDeviceEx binds the exact same GPU.
+    static void SetTargetAdapterLuid(LUID luid);
 
     // Binds the active OpenXRManager instance that receives stereo eye textures.
     static void BindOpenXRManager(OpenXRManager* xrMgr);
@@ -69,6 +78,8 @@ public:
     // Releases D3D9-side resources on Device::Reset.
     void ReleaseD3D9Resources();
     void Shutdown();
+    // Prevents static destructor from acquiring locks / releasing COM into unloading DLLs during ExitProcess.
+    static void NotifyProcessTerminating();
 
     // Captures the active D3D9 backbuffer region (or pSourceRect when smaller than the backbuffer) into
     // image slot `slot` (0 = mono/left, 1 = right in AFR) and records which pose sample / eye rendered it.
@@ -77,20 +88,55 @@ public:
 
     // Sysmem fallback: the GPU->CPU readback of the frame captured at Present is deferred until the next
     // BeginScene (or Present), when the GPU has normally finished it, instead of stalling Present on it.
+    // Zero-copy D3D9Ex: polls per-slot EventQueries so completed GPU frames promote immediately.
     void ResolvePendingReadback(IDirect3DDevice9* d3d9Dev);
+
+    // Called immediately after D3D9 Present returns: promotes the just-submitted zero-copy GPU surface
+    // once its EventQuery returns S_OK (guaranteeing zero D3D9Ex<->D3D11 race/tearing), and optionally
+    // paces UE3 1:1 to OpenXR's xrWaitFrame pose ticks (eliminating 120Hz-vs-90Hz head-turn beat judder).
+    void CompleteFrameAndPaceToOpenXR(IDirect3DDevice9* d3d9Dev, uint64_t presentedSampleId, int eye);
+
+    // Called on the OpenXR thread right after publishing a fresh predicted HMD pose to UE3Bridge.
+    static void NotifyOpenXRPosePublished(uint64_t sampleId, bool pacingActive);
 
     // Game window (from IDirect3D9::CreateDevice) for the VR menu pointer.
     static HWND GameWindow();
+    // Publishes exact virtual-screen client coordinates for super-monitor VR resolutions so
+    // WM_MOUSE* lParam and ScreenToClient cover 100% of a backbuffer taller than the desktop.
+    static void SetVrLaserClientPos(bool active, int clientX, int clientY);
+    // Locks the subclassed game window against OS/DWM WM_SIZE shrinking back down to desktop work-area
+    // height (e.g. 1363px on a 1440p monitor) after UE3 setres has resized the backbuffer to 2160x2160+.
+    static void SetLockedClientResolution(int width, int height);
+
+    // 2D-composited analytical vector crosshair drawn directly onto the Mono eye swapchain at full native
+    // headset resolution (eliminates binocular double-vision and 256x256 quad blur completely).
+    struct ReticleOverlay {
+        bool  visible = false;
+        bool  lit     = false;
+        float u       = 0.5f;
+        float v       = 0.5f;
+        float radU    = 0.02f;
+        float radV    = 0.02f;
+    };
+    void SetMonoReticleOverlay(const ReticleOverlay& ov);
+
+    // Optional OpenXR eye-gaze UV (XR_EXT_eye_gaze_interaction) for gaze-adaptive sharpening & peripheral anti-shimmer.
+    struct EyeGazeOverlay {
+        bool  active = false;
+        float u      = 0.5f;
+        float v      = 0.5f;
+    };
+    void SetEyeGazeOverlay(const EyeGazeOverlay& gz);
 
     ID3D11Texture2D* GetEyeTextureD3D11(int eye) const {
-        return (eye >= 0 && eye < 2) ? m_d3d11SharedTex[eye] : nullptr;
+        return (eye >= 0 && eye < kBridgeSlots) ? m_d3d11SharedTex[eye] : nullptr;
     }
     HANDLE GetEyeSharedHandle(int eye) const {
-        return (eye >= 0 && eye < 2) ? m_sharedHandles[eye] : nullptr;
+        return (eye >= 0 && eye < kBridgeSlots) ? m_sharedHandles[eye] : nullptr;
     }
     uint32_t EyeWidth() const { return m_eyeWidth; }
     uint32_t EyeHeight() const { return m_eyeHeight; }
-    bool IsD3D11Ready() const { return m_d3d11SharedTex[0] != nullptr && m_d3d11SharedTex[1] != nullptr; }
+    bool IsD3D11Ready() const { return m_d3d11SharedTex[0] != nullptr; }
     bool HasD3D9Device() const {
         std::lock_guard lock(m_mutex);
         return m_d3d9Dev != nullptr;
@@ -116,35 +162,52 @@ private:
     ID3D11DeviceContext* m_ownedD3d11Ctx        = nullptr;
     ID3D11Device*        m_d3d11Dev             = nullptr;
     ID3D11DeviceContext* m_d3d11Ctx             = nullptr;
-    ID3D11Texture2D*     m_d3d11SharedTex[2]    = {nullptr, nullptr};
-    ID3D11ShaderResourceView* m_sharedSrv[2]    = {nullptr, nullptr};
+    ID3D11Texture2D*     m_d3d11SharedTex[kBridgeSlots] = {nullptr, nullptr, nullptr};
+    ID3D11ShaderResourceView* m_sharedSrv[kBridgeSlots] = {nullptr, nullptr, nullptr};
     ID3D11Texture2D*     m_sharpTex             = nullptr;
     ID3D11RenderTargetView* m_sharpRtv          = nullptr;
+    uint32_t             m_sharpTexW            = 0;
+    uint32_t             m_sharpTexH            = 0;
+    DXGI_FORMAT          m_sharpTexFmt          = DXGI_FORMAT_UNKNOWN;
     ID3D11VertexShader*  m_sharpVs              = nullptr;
     ID3D11PixelShader*   m_sharpPs              = nullptr;
     ID3D11SamplerState*  m_sharpSampler         = nullptr;
     ID3D11Buffer*        m_sharpCbuf            = nullptr;
     bool                 m_sharpReady           = false;
+    bool                 CreateSharedTexturesLocked(uint32_t width, uint32_t height);
+    bool                 BindD3D9DeviceLocked(IDirect3DDevice9* d3d9Dev);
+    bool                 EnsureSharpTargetLocked(uint32_t width, uint32_t height, DXGI_FORMAT baseFmt);
     void                 InitSharpenPipelineLocked();
     void                 ReleaseSharpenPipelineLocked();
-    HANDLE               m_sharedHandles[2]     = {nullptr, nullptr};
+    HANDLE               m_sharedHandles[kBridgeSlots]  = {nullptr, nullptr, nullptr};
 
-    IDirect3DDevice9*    m_d3d9Dev              = nullptr;
-    IDirect3DTexture9*   m_d3d9SharedTex[2]     = {nullptr, nullptr};
-    IDirect3DSurface9*   m_d3d9SharedSurf[2]    = {nullptr, nullptr};
-    IDirect3DSurface9*   m_d3d9SysMemSurf[2]    = {nullptr, nullptr};
-    IDirect3DQuery9*     m_d3d9EventQuery       = nullptr;
+    IDirect3DDevice9*    m_d3d9Dev                      = nullptr;
+    IDirect3DTexture9*   m_d3d9SharedTex[kBridgeSlots]  = {nullptr, nullptr, nullptr};
+    IDirect3DSurface9*   m_d3d9SharedSurf[kBridgeSlots] = {nullptr, nullptr, nullptr};
+    IDirect3DSurface9*   m_d3d9SysMemSurf[kBridgeSlots] = {nullptr, nullptr, nullptr};
+    IDirect3DQuery9*     m_d3d9EventQuery[kBridgeSlots] = {nullptr, nullptr, nullptr};
 
-    SlotInfo             m_slotInfo[2]{};
+    SlotInfo             m_slotInfo[kBridgeSlots]{};
+    SlotInfo             m_inFlightInfo[kBridgeSlots]{};
+    bool                 m_slotInFlight[kBridgeSlots]   = {false, false, false};
+    int                  m_monoReadySlot                = 0;
+    int                  m_monoLastReadSlot             = -1;
+    int                  m_monoLastWriteSlot            = 0;
     SlotInfo             m_pendingInfo{};
-    int                  m_pendingSlot          = -1;
+    int                  m_pendingSlot                  = -1;
     void                 ResolvePendingReadbackLocked(IDirect3DDevice9* d3d9Dev);
+    void                 PollCompletedZeroCopySlotsLocked();
     uint64_t             m_captureSerial        = 0;
+    uint64_t             m_lastBindFailMs       = 0;
     uint32_t             m_eyeWidth             = 0;
     uint32_t             m_eyeHeight            = 0;
+    uint32_t             m_sharedWidth          = 0;
+    uint32_t             m_sharedHeight         = 0;
     bool                 m_usingZeroCopyHandles = false;
     std::atomic<uint32_t> m_lastBackBufferW{0};
     std::atomic<uint32_t> m_lastBackBufferH{0};
+    ReticleOverlay       m_reticleOverlay{};
+    EyeGazeOverlay       m_eyeGazeOverlay{};
     mutable std::mutex   m_mutex;
 };
 
